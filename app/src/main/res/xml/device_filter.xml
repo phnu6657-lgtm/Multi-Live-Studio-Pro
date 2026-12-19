@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB Video Class (UVC) Interface Class 14 (0x0E) = CC_VIDEO -->
+    <usb-device class="14" />
+    <!-- USB Miscellaneous / IAD used by composite UVC + UAC HDMI Capture Cards -->
+    <usb-device class="239" subclass="2" protocol="1" />
+    <!-- Common USB HDMI Capture Card VIDs (MacroSilicon MS2109/MS2130, Hagibis, Elgato, Genki) -->
+    <usb-device vendor-id="21325" /> <!-- 0x534D MacroSilicon -->
+    <usb-device vendor-id="13407" /> <!-- 0x345F UltraSemi/MS2130 -->
+    <usb-device vendor-id="4057" />  <!-- 0x0FD9 Elgato -->
+    <usb-device vendor-id="2849" />  <!-- 0x0B21 Generic UVC -->
+    <usb-device vendor-id="7119" />  <!-- 0x1BCF Sunplus UVC -->
+</resources>
