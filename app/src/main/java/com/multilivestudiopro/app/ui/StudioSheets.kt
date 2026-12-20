@@ -25,7 +25,6 @@ import androidx.compose.ui.unit.sp
 import com.multilivestudiopro.app.core.audio.AudioInputSource
 import com.multilivestudiopro.app.core.mixer.CameraSource
 import com.multilivestudiopro.app.core.mixer.TransitionMode
-import com.multilivestudiopro.app.core.platforms.IntegrationStatus
 import com.multilivestudiopro.app.ui.theme.StudioColors
 
 @OptIn(ExperimentalMaterial3Api::class)

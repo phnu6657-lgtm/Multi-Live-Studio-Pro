@@ -93,7 +93,7 @@ fun LiveStudioScreen(vm: StudioViewModel) {
         onDispose { phoneCameraManager.release() }
     }
 
-    val togglePhoneOrientation = {
+    val togglePhoneOrientation: () -> Unit = {
         activity?.let { act ->
             if (isLandscape) {
                 act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT

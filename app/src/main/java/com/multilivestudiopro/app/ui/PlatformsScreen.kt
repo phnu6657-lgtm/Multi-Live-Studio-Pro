@@ -193,9 +193,10 @@ fun PlatformsScreen(vm: StudioViewModel) {
 
                 Text(item.detailMessage, color = StudioColors.TextSecondary, fontSize = 11.sp)
 
-                if (!item.lastError.isNullOrBlank()) {
+                val errText = item.lastError
+                if (!errText.isNullOrBlank()) {
                     Text(
-                        item.lastError,
+                        errText,
                         color = StudioColors.LiveRedBright,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium
