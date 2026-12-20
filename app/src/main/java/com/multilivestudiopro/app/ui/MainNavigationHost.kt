@@ -1,66 +1,127 @@
 package com.multilivestudiopro.app.ui
 
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.padding
+import android.content.res.Configuration
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.filled.Comment
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.multilivestudiopro.app.MultiLiveApp
+import com.multilivestudiopro.app.OAuthDeepLinkEvent
+import com.multilivestudiopro.app.ui.theme.StudioColors
 
 private enum class StudioNavDestination(val label: String, val icon: ImageVector) {
-    STUDIO("Studio", Icons.Filled.Videocam),
-    PLATFORMS("Platforms", Icons.Filled.Public),
-    COMMENTS("Comments", Icons.Filled.Comment),
-    MONITOR("Monitor", Icons.Filled.Memory),
-    PRESETS("Presets", Icons.Filled.Bookmark)
+    STUDIO("Studio", Icons.Rounded.Videocam),
+    PLATFORMS("Platforms", Icons.Rounded.Public),
+    COMMENTS("Comments", Icons.Rounded.ChatBubbleOutline),
+    MONITOR("Monitor", Icons.Rounded.Memory),
+    PRESETS("Presets", Icons.Rounded.Bookmarks)
 }
 
+/**
+ * Adaptive navigation shell:
+ * - Portrait: sleek bottom NavigationBar
+ * - Landscape: compact left NavigationRail so the 16:9 Program Monitor stays tall and clear!
+ * - Automatically returns to Platforms tab after OAuth deep-link callback completes.
+ */
 @Composable
-fun MainNavigationHost(app: MultiLiveApp) {
+fun MainNavigationHost(
+    @Suppress("UNUSED_PARAMETER") app: MultiLiveApp,
+    oauthEvent: OAuthDeepLinkEvent? = null,
+    onOAuthEventConsumed: () -> Unit = {}
+) {
+    val vm: StudioViewModel = viewModel()
     var current by remember { mutableStateOf(StudioNavDestination.STUDIO) }
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    Scaffold(
-        containerColor = Color(0xFF0B0D10),
-        bottomBar = {
-            NavigationBar(containerColor = Color(0xFF13171D)) {
+    LaunchedEffect(oauthEvent?.timestamp) {
+        if (oauthEvent != null) {
+            vm.handleOAuthCallback(
+                platformSlug = oauthEvent.platform,
+                status = oauthEvent.status,
+                sessionToken = oauthEvent.session,
+                accountName = oauthEvent.account,
+                liveCapable = oauthEvent.liveCapable
+            )
+            // Always return automatically to Platform Selection screen after login!
+            current = StudioNavDestination.PLATFORMS
+            onOAuthEventConsumed()
+        }
+    }
+
+    val content: @Composable (Modifier) -> Unit = { mod ->
+        Box(modifier = mod.background(StudioColors.Canvas)) {
+            when (current) {
+                StudioNavDestination.STUDIO -> LiveStudioScreen(vm = vm)
+                StudioNavDestination.PLATFORMS -> PlatformsScreen(vm = vm)
+                StudioNavDestination.COMMENTS -> CommentsScreen(vm = vm)
+                StudioNavDestination.MONITOR -> MonitorScreen(vm = vm)
+                StudioNavDestination.PRESETS -> PresetsScreen(
+                    vm = vm,
+                    onPresetLoaded = { current = StudioNavDestination.STUDIO }
+                )
+            }
+        }
+    }
+
+    if (isLandscape) {
+        Row(modifier = Modifier.fillMaxSize().background(StudioColors.Canvas)) {
+            NavigationRail(
+                containerColor = StudioColors.Surface,
+                contentColor = StudioColors.TextSecondary,
+                modifier = Modifier.width(62.dp)
+            ) {
+                Spacer(Modifier.height(6.dp))
                 StudioNavDestination.entries.forEach { dest ->
-                    NavigationBarItem(
+                    NavigationRailItem(
                         selected = current == dest,
                         onClick = { current = dest },
-                        icon = { Icon(dest.icon, contentDescription = dest.label) },
-                        label = { Text(dest.label) }
+                        icon = { Icon(dest.icon, contentDescription = dest.label, modifier = Modifier.size(20.dp)) },
+                        colors = NavigationRailItemDefaults.colors(
+                            selectedIconColor = Color.White,
+                            indicatorColor = StudioColors.ActionBlue,
+                            unselectedIconColor = StudioColors.TextSecondary
+                        )
                     )
                 }
             }
+            content(Modifier.weight(1f).fillMaxHeight())
         }
-    ) { padding ->
-        Box(modifier = Modifier.padding(padding)) {
-            when (current) {
-                StudioNavDestination.STUDIO -> LiveStudioScreen(
-                    usbManager = app.usbCaptureManager,
-                    hardwareMonitor = app.hardwareMonitor
-                )
-                StudioNavDestination.PLATFORMS -> PlatformsScreen(
-                    integrations = app.platformIntegrations,
-                    keystore = app.keystoreManager
-                )
-                StudioNavDestination.COMMENTS -> CommentsScreen()
-                StudioNavDestination.MONITOR -> MonitorScreen(
-                    hardwareMonitor = app.hardwareMonitor,
-                    usbManager = app.usbCaptureManager
-                )
-                StudioNavDestination.PRESETS -> PresetsScreen(
-                    repository = app.presetRepository
-                )
+    } else {
+        Scaffold(
+            containerColor = StudioColors.Canvas,
+            bottomBar = {
+                NavigationBar(
+                    containerColor = StudioColors.Surface,
+                    tonalElevation = 0.dp
+                ) {
+                    StudioNavDestination.entries.forEach { dest ->
+                        NavigationBarItem(
+                            selected = current == dest,
+                            onClick = { current = dest },
+                            icon = { Icon(dest.icon, contentDescription = dest.label, modifier = Modifier.size(20.dp)) },
+                            label = { Text(dest.label, fontSize = 10.sp) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = Color.White,
+                                selectedTextColor = Color.White,
+                                indicatorColor = StudioColors.ActionBlue,
+                                unselectedIconColor = StudioColors.TextSecondary,
+                                unselectedTextColor = StudioColors.TextSecondary
+                            )
+                        )
+                    }
+                }
             }
+        ) { padding ->
+            content(Modifier.padding(padding).fillMaxSize())
         }
     }
 }

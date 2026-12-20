@@ -4,14 +4,18 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -21,26 +25,40 @@ import androidx.compose.ui.unit.sp
 import com.multilivestudiopro.app.BuildConfig
 import com.multilivestudiopro.app.core.platforms.IntegrationStatus
 import com.multilivestudiopro.app.core.platforms.PlatformAccountState
-import com.multilivestudiopro.app.core.platforms.PlatformIntegrations
 import com.multilivestudiopro.app.core.platforms.PlatformType
 import com.multilivestudiopro.app.core.security.KeystoreManager
+import com.multilivestudiopro.app.ui.theme.StudioColors
 
 @Composable
-fun PlatformsScreen(
-    integrations: PlatformIntegrations,
-    keystore: KeystoreManager
-) {
+fun PlatformsScreen(vm: StudioViewModel) {
     val context = LocalContext.current
-    var platforms by remember { mutableStateOf(integrations.getInitialStates()) }
+    val platforms by vm.platforms.collectAsState()
+    val authNotice by vm.authNotice.collectAsState()
+    val keystore = vm.keystoreManager
+
     var customUrl by remember { mutableStateOf(keystore.getSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL) ?: "") }
     var customKey by remember { mutableStateOf("") }
-    var savedBanner by remember { mutableStateOf<String?>(null) }
+    var savedMsg by remember { mutableStateOf<String?>(null) }
+
+    val launchOAuth: (PlatformType) -> Unit = { p ->
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("${BuildConfig.RELAY_BASE_URL}/oauth/${p.oauthSlug}/start"))
+        runCatching { context.startActivity(intent) }
+    }
+
+    val handlePlatformToggle: (PlatformAccountState) -> Unit = { item ->
+        // If user taps an unauthenticated social app, jump straight to its login page!
+        if (item.platform != PlatformType.CUSTOM_RTMP && !item.selected && !item.connected) {
+            launchOAuth(item.platform)
+        } else {
+            vm.togglePlatformSelection(item.platform.name)
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0B0D10))
-            .padding(14.dp),
+            .background(StudioColors.Canvas)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
@@ -49,33 +67,86 @@ fun PlatformsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Platforms & Accounts", color = Color(0xFFE6E9EE), fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { platforms = platforms.map { it.copy(selected = true) } }) {
-                        Text("All")
-                    }
-                    TextButton(onClick = { platforms = platforms.map { it.copy(selected = false) } }) {
-                        Text("Clear")
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("เลือกแพลตฟอร์ม & ล็อกอิน", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = StudioColors.TextPrimary)
+                    Text("ไม่ต้องใส่ Stream Key · จำบัญชีไว้เปิดใหม่ไม่ต้องล็อกอินซ้ำ", fontSize = 11.sp, color = StudioColors.TextSecondary)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SmallActionPill("ทั้งหมด") { vm.setAllPlatformsSelected(true) }
+                    SmallActionPill("ล้าง") { vm.setAllPlatformsSelected(false) }
+                }
+            }
+        }
+
+        if (!authNotice.isNullOrBlank()) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(StudioColors.OnAirGreen.copy(alpha = 0.14f))
+                        .border(1.dp, StudioColors.OnAirGreenBright.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(authNotice ?: "", color = StudioColors.OnAirGreenBright, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { vm.clearAuthNotice() }, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = StudioColors.OnAirGreenBright, modifier = Modifier.size(16.dp))
                     }
                 }
             }
         }
 
         items(platforms, key = { it.platform.name }) { item ->
-            val statusColor = when (item.status) {
-                IntegrationStatus.CONNECTED_READY -> Color(0xFF4ADE80)
-                IntegrationStatus.INTEGRATION_PENDING -> Color(0xFFF59E0B)
-                IntegrationStatus.ERROR -> Color(0xFFF87171)
-                IntegrationStatus.NOT_CONNECTED -> Color(0xFF9CA3AF)
+            val brandColor = when (item.platform) {
+                PlatformType.FACEBOOK -> StudioColors.FacebookBlue
+                PlatformType.YOUTUBE -> StudioColors.YouTubeRed
+                PlatformType.TIKTOK -> StudioColors.TikTokTeal
+                PlatformType.CUSTOM_RTMP -> StudioColors.ActionBlue
             }
+            val brandGlyph = when (item.platform) {
+                PlatformType.FACEBOOK -> "f"
+                PlatformType.YOUTUBE -> "▶"
+                PlatformType.TIKTOK -> "♪"
+                PlatformType.CUSTOM_RTMP -> "RT"
+            }
+            val statusLabel = when (item.status) {
+                IntegrationStatus.LIVE_CONFIRMED -> "กำลังไลฟ์ (LIVE)"
+                IntegrationStatus.CONNECTED_READY -> "ล็อกอินแล้ว · พร้อมไลฟ์"
+                IntegrationStatus.INTEGRATION_PENDING -> if (item.connected) "ล็อกอินแล้ว · รอสิทธิ์ TikTok LIVE API" else "รอสิทธิ์ TikTok LIVE API"
+                IntegrationStatus.DISCONNECTED -> "หลุดการเชื่อมต่อ"
+                IntegrationStatus.ERROR -> "เกิดข้อผิดพลาด"
+                IntegrationStatus.NOT_CONNECTED -> "ยังไม่ได้ล็อกอิน"
+            }
+            val statusColor = when (item.status) {
+                IntegrationStatus.CONNECTED_READY, IntegrationStatus.LIVE_CONFIRMED -> StudioColors.OnAirGreenBright
+                IntegrationStatus.INTEGRATION_PENDING -> StudioColors.WarnAmberBright
+                IntegrationStatus.DISCONNECTED, IntegrationStatus.ERROR -> StudioColors.LiveRedBright
+                IntegrationStatus.NOT_CONNECTED -> StudioColors.TextSecondary
+            }
+
+            var targetMenuOpen by remember { mutableStateOf(false) }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF13171D), RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        when {
+                            item.status == IntegrationStatus.DISCONNECTED -> Color(0xFF231215)
+                            item.selected -> StudioColors.SurfaceElevated
+                            else -> StudioColors.Surface
+                        }
+                    )
                     .border(
-                        1.dp,
-                        if (item.selected) Color(0xFF2563EB) else Color(0xFF272E38),
-                        RoundedCornerShape(10.dp)
+                        width = if (item.selected || item.status == IntegrationStatus.DISCONNECTED) 1.5.dp else 1.dp,
+                        color = when {
+                            item.status == IntegrationStatus.DISCONNECTED -> StudioColors.LiveRedBright
+                            item.selected -> brandColor.copy(alpha = 0.85f)
+                            else -> StudioColors.Hairline
+                        },
+                        shape = RoundedCornerShape(12.dp)
                     )
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -85,60 +156,160 @@ fun PlatformsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = item.selected,
-                            onCheckedChange = { checked ->
-                                platforms = platforms.map {
-                                    if (it.platform == item.platform) it.copy(selected = checked) else it
-                                }
-                            }
-                        )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f).clickable { handlePlatformToggle(item) }
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(brandColor.copy(alpha = 0.18f))
+                                .border(1.dp, brandColor.copy(alpha = 0.55f), RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(brandGlyph, color = brandColor, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
+                        }
                         Column {
-                            Text(item.platform.name.replace('_', ' '), color = Color.White, fontWeight = FontWeight.SemiBold)
-                            Text(item.status.name.replace('_', ' '), color = statusColor, fontSize = 11.sp)
+                            Text(item.platform.displayName, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text(
+                                buildString {
+                                    append(statusLabel)
+                                    if (item.accountLabel.isNotBlank()) append(" · ${item.accountLabel}")
+                                },
+                                color = statusColor,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
 
-                    if (item.platform == PlatformType.FACEBOOK || item.platform == PlatformType.YOUTUBE) {
-                        val slug = item.platform.name.lowercase()
-                        Button(
+                    Checkbox(
+                        checked = item.selected,
+                        onCheckedChange = { handlePlatformToggle(item) }
+                    )
+                }
+
+                Text(item.detailMessage, color = StudioColors.TextSecondary, fontSize = 11.sp)
+
+                if (!item.lastError.isNullOrBlank()) {
+                    Text(
+                        item.lastError,
+                        color = StudioColors.LiveRedBright,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                // Page / Channel Selector for logged-in Facebook or YouTube (Zero Stream Key!)
+                if ((item.platform == PlatformType.FACEBOOK || item.platform == PlatformType.YOUTUBE) && item.connected) {
+                    Box {
+                        OutlinedButton(
                             onClick = {
-                                val url = "${BuildConfig.RELAY_BASE_URL}/oauth/$slug/start"
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                runCatching { context.startActivity(intent) }
+                                if (item.targets.isEmpty()) vm.loadTargetsFor(item.platform)
+                                targetMenuOpen = true
                             },
-                            modifier = Modifier.height(38.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp)
                         ) {
-                            Text("OAuth Connect", fontSize = 12.sp)
+                            Icon(Icons.Rounded.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = when {
+                                    !item.selectedTargetName.isNullOrBlank() ->
+                                        if (item.platform == PlatformType.FACEBOOK) "เพจ: ${item.selectedTargetName}" else "ช่อง: ${item.selectedTargetName}"
+                                    item.platform == PlatformType.FACEBOOK -> "เลือก Facebook Page"
+                                    else -> "เลือกช่อง YouTube"
+                                },
+                                fontSize = 12.sp
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = targetMenuOpen,
+                            onDismissRequest = { targetMenuOpen = false }
+                        ) {
+                            if (item.targets.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("กำลังโหลดรายการเพจ/ช่อง...") },
+                                    onClick = {
+                                        vm.loadTargetsFor(item.platform)
+                                        targetMenuOpen = false
+                                    }
+                                )
+                            } else {
+                                item.targets.forEach { t ->
+                                    DropdownMenuItem(
+                                        text = { Text(t.name) },
+                                        onClick = {
+                                            vm.selectPlatformTarget(item.platform, t.id, t.name)
+                                            targetMenuOpen = false
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                Text(item.detailMessage, color = Color(0xFF9CA3AF), fontSize = 12.sp)
+
+                // Separate Login / Logout button per app
+                if (item.platform != PlatformType.CUSTOM_RTMP) {
+                    if (!item.connected) {
+                        Button(
+                            onClick = { launchOAuth(item.platform) },
+                            colors = ButtonDefaults.buttonColors(containerColor = brandColor),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth().height(40.dp)
+                        ) {
+                            Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("ล็อกอิน ${item.platform.displayName} (ไม่ต้องใส่ Key)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { vm.logoutPlatform(item.platform) },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = StudioColors.LiveRedBright),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth().height(38.dp)
+                        ) {
+                            Icon(Icons.Rounded.Logout, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("ออกจากระบบ ${item.platform.displayName}", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
             }
         }
 
+        // Custom RTMP Backup (can be checked simultaneously alongside logged-in apps)
         item {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF13171D), RoundedCornerShape(10.dp))
-                    .border(1.dp, Color(0xFF272E38), RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(StudioColors.Surface)
+                    .border(1.dp, StudioColors.Hairline, RoundedCornerShape(12.dp))
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Custom RTMP Fallback (Android Keystore)", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Rounded.Security, contentDescription = null, tint = StudioColors.OnAirGreenBright, modifier = Modifier.size(16.dp))
+                    Text("Custom RTMP สำรอง (Keystore AES-256)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
                 OutlinedTextField(
                     value = customUrl,
                     onValueChange = { customUrl = it },
-                    label = { Text("RTMP / RTMPS URL") },
+                    label = { Text("RTMP / RTMPS Ingest URL") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = customKey,
                     onValueChange = { customKey = it },
-                    label = { Text("Stream Key (Encrypted AES-256-GCM)") },
+                    label = { Text("Stream Key สำรอง (เข้ารหัสในเครื่อง)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -151,20 +322,35 @@ fun PlatformsScreen(
                                 keystore.saveSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY, customKey.trim())
                                 customKey = ""
                             }
-                            savedBanner = "Saved securely into Android Keystore"
-                            platforms = integrations.getInitialStates()
+                            vm.refreshPlatforms()
+                            savedMsg = "บันทึกช่องทาง RTMP สำรองเรียบร้อยแล้ว"
                         } else {
-                            savedBanner = "URL must start with rtmp:// or rtmps://"
+                            savedMsg = "URL ต้องขึ้นต้นด้วย rtmp:// หรือ rtmps://"
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(10.dp)
                 ) {
-                    Text("Save Encrypted RTMP")
+                    Text("บันทึกปลายทาง RTMP สำรอง", fontWeight = FontWeight.SemiBold)
                 }
-                savedBanner?.let {
-                    Text(it, color = Color(0xFF4ADE80), fontSize = 12.sp)
+                savedMsg?.let {
+                    Text(it, color = StudioColors.OnAirGreenBright, fontSize = 11.sp)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SmallActionPill(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(StudioColors.SurfaceElevated)
+            .border(1.dp, StudioColors.Hairline, RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(label, color = StudioColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
     }
 }
