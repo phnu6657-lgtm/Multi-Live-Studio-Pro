@@ -46,6 +46,8 @@ import com.multilivestudiopro.app.core.mixer.TransitionMode
 import com.multilivestudiopro.app.core.streaming.RtmpStreamingService
 import com.multilivestudiopro.app.core.usb.UsbCaptureCardState
 import com.multilivestudiopro.app.ui.theme.StudioColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun LiveStudioScreen(vm: StudioViewModel) {
@@ -84,9 +86,19 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    val scope = rememberCoroutineScope()
     var pendingStartLiveAfterPerm by remember { mutableStateOf(false) }
 
     val rtmpActive = liveState.isConnecting || liveState.isLiveConfirmed
+
+    val launchRtmpAfterCameraRelease: () -> Unit = {
+        scope.launch {
+            phoneCameraManager.release()
+            // Give CameraX/Camera2 HAL time to release the hardware camera on Redmi 14C
+            delay(320L)
+            vm.startDirectRtmpLive()
+        }
+    }
 
     val cameraPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -102,8 +114,7 @@ fun LiveStudioScreen(vm: StudioViewModel) {
         if (pendingStartLiveAfterPerm) {
             pendingStartLiveAfterPerm = false
             if (camOk && micOk) {
-                phoneCameraManager.release()
-                vm.startDirectRtmpLive()
+                launchRtmpAfterCameraRelease()
             }
         }
     }
@@ -114,8 +125,7 @@ fun LiveStudioScreen(vm: StudioViewModel) {
         hasCameraPermission = camOk
         hasMicPermission = micOk
         if (camOk && micOk) {
-            phoneCameraManager.release()
-            vm.startDirectRtmpLive()
+            launchRtmpAfterCameraRelease()
         } else {
             pendingStartLiveAfterPerm = true
             val needed = buildList {
@@ -521,6 +531,11 @@ private fun ProgramMonitorCard(
     modifier: Modifier = Modifier
 ) {
     val cornerShape = if (isFullScreen) RoundedCornerShape(0.dp) else RoundedCornerShape(12.dp)
+    val safeInsetModifier = if (isFullScreen) {
+        Modifier.safeDrawingPadding()
+    } else {
+        Modifier
+    }
 
     Box(
         modifier = modifier
@@ -534,6 +549,19 @@ private fun ProgramMonitorCard(
                     shape = cornerShape
                 )
             )
+            // Double-tap ANYWHERE on the monitor to expand OR minimize fullscreen!
+            .pointerInput(activeCam, isFullScreen, isLiveConfirmed, isConnecting) {
+                detectTapGestures(
+                    onDoubleTap = { onToggleFullScreen() },
+                    onTap = { offset ->
+                        if (activeCam == CameraSource.PHONE && !isLiveConfirmed && !isConnecting) {
+                            val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            onTapFocus(nx, ny)
+                        }
+                    }
+                )
+            }
     ) {
         // Use RtmpStreamingService TextureView preview when LIVE/CONNECTING; CameraX PreviewView in standby!
         if (hasCameraPermission && (isLiveConfirmed || isConnecting)) {
@@ -573,15 +601,6 @@ private fun ProgramMonitorCard(
                 modifier = Modifier
                     .fillMaxSize()
                     .alpha(if (activeCam == CameraSource.PHONE) 1f else 0f)
-                    .pointerInput(activeCam) {
-                        if (activeCam == CameraSource.PHONE) {
-                            detectTapGestures { offset ->
-                                val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                onTapFocus(nx, ny)
-                            }
-                        }
-                    }
             )
         }
 
@@ -661,63 +680,73 @@ private fun ProgramMonitorCard(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Top-left subtle broadcast tally scrim
-        Row(
+        // Overlay HUD padded cleanly inside status bar / notch / navigation bar when fullscreen!
+        Box(
             modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(10.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(Color(0xB807090D))
-                .padding(horizontal = 9.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                .fillMaxSize()
+                .then(safeInsetModifier)
         ) {
-            Text(
-                text = if (isLiveConfirmed) "LIVE ${formatElapsed(liveElapsedSec)}" else "ON AIR · ${activeCam.name}",
-                color = if (isLiveConfirmed) StudioColors.LiveRedBright else StudioColors.OnAirGreenBright,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Text("·", color = StudioColors.TextMuted, fontSize = 11.sp)
-            Text("PREV ${prevCam.name}", color = StudioColors.TextSecondary, fontSize = 10.sp)
-        }
-
-        // Top-right REC badge + Flip Lens + Fullscreen Expand/Collapse
-        Row(
-            modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            if (isRecording) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(StudioColors.LiveRed)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text("REC ${formatElapsed(recordElapsedSec)}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-            if (activeCam == CameraSource.PHONE && hasCameraPermission) {
-                MonitorIconButton(Icons.Rounded.Cameraswitch, "Flip lens", onFlipLens)
-            }
-            MonitorIconButton(
-                if (isFullScreen) Icons.Rounded.CloseFullscreen else Icons.Rounded.Fullscreen,
-                if (isFullScreen) "Exit full screen" else "Full screen",
-                onToggleFullScreen
-            )
-        }
-
-        // Bottom overlay bar INSIDE the screen: Zoom Slider + Exposure EV
-        if (activeCam == CameraSource.PHONE && hasCameraPermission) {
+            // Top-left subtle broadcast tally scrim
             Row(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xB807090D))
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                Text(
+                    text = if (isLiveConfirmed) "LIVE ${formatElapsed(liveElapsedSec)}" else "ON AIR · ${activeCam.name}",
+                    color = if (isLiveConfirmed) StudioColors.LiveRedBright else StudioColors.OnAirGreenBright,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text("·", color = StudioColors.TextMuted, fontSize = 11.sp)
+                Text(
+                    text = if (isFullScreen) "เคาะ 2 ครั้ง = ย่อ" else "เคาะ 2 ครั้ง = ขยาย",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 10.sp
+                )
+            }
+
+            // Top-right REC badge + Flip Lens + Fullscreen Expand/Collapse
+            Row(
+                modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (isRecording) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(StudioColors.LiveRed)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("REC ${formatElapsed(recordElapsedSec)}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (activeCam == CameraSource.PHONE && hasCameraPermission) {
+                    MonitorIconButton(Icons.Rounded.Cameraswitch, "Flip lens", onFlipLens)
+                }
+                MonitorIconButton(
+                    if (isFullScreen) Icons.Rounded.CloseFullscreen else Icons.Rounded.Fullscreen,
+                    if (isFullScreen) "Exit full screen" else "Full screen",
+                    onToggleFullScreen
+                )
+            }
+
+            // Bottom overlay bar INSIDE the screen: Zoom Slider + Exposure EV
+            if (activeCam == CameraSource.PHONE && hasCameraPermission) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                 // Translucent in-screen Zoom control
                 Row(
                     modifier = Modifier
@@ -783,6 +812,7 @@ private fun ProgramMonitorCard(
                     )
                 }
             }
+        }
         }
     }
 }

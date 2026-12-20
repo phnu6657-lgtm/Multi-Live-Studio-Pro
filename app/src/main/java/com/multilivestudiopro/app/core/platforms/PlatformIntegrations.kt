@@ -94,7 +94,8 @@ class PlatformIntegrations(private val keystore: KeystoreManager) {
         val ttConnected = keystore.hasSecret(KeystoreManager.KEY_TT_ACCESS_TOKEN)
         val ttLiveCapable = keystore.getSecret(KeystoreManager.KEY_TT_LIVE_CAPABLE) == "true"
         val rtmpUrl = keystore.getSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty().trim()
-        val rtmpReady = rtmpUrl.startsWith("rtmp://", ignoreCase = true) || rtmpUrl.startsWith("rtmps://", ignoreCase = true)
+        val rtmpKey = keystore.getSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY).orEmpty().trim()
+        val rtmpReady = com.multilivestudiopro.app.core.streaming.RtmpStreamingService.hasValidStreamConfig(rtmpUrl, rtmpKey)
 
         val fbTargetId = keystore.getSecret(KeystoreManager.KEY_FB_TARGET_ID)
         val fbTargetName = keystore.getSecret(KeystoreManager.KEY_FB_TARGET_NAME)
@@ -296,11 +297,12 @@ class PlatformIntegrations(private val keystore: KeystoreManager) {
             }
             if (platform == PlatformType.CUSTOM_RTMP) {
                 val url = keystore.getSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty().trim()
-                val ready = url.startsWith("rtmp://", ignoreCase = true) || url.startsWith("rtmps://", ignoreCase = true)
+                val key = keystore.getSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY).orEmpty().trim()
+                val ready = com.multilivestudiopro.app.core.streaming.RtmpStreamingService.hasValidStreamConfig(url, key)
                 return@withContext AutoBroadcastResult(
                     platform = platform,
                     ok = ready,
-                    message = if (ready) "พร้อมส่งออก RTMP ตรงจากโทรศัพท์ทันที (ไม่ต้องผ่าน Relay)" else "ยังไม่ได้ตั้งค่า RTMP / RTMPS URL"
+                    message = if (ready) "พร้อมส่งออก RTMP ตรงจากโทรศัพท์ทันที (ไม่ต้องผ่าน Relay)" else "ยังไม่ได้ใส่ Stream Key ของ Facebook / YouTube"
                 )
             }
             val key = sessionKeyFor(platform) ?: return@withContext AutoBroadcastResult(platform, false, message = "Unsupported")

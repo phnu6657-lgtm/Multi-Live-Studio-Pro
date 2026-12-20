@@ -444,28 +444,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun hasCustomRtmpConfigured(): Boolean {
-        val url = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty().trim()
-        return url.startsWith("rtmp://", ignoreCase = true) || url.startsWith("rtmps://", ignoreCase = true)
+        val url = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty()
+        val key = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_STREAM_KEY).orEmpty()
+        return RtmpStreamingService.hasValidStreamConfig(url, key)
     }
 
     /** Starts REAL H.264/AAC RTMP/RTMPS live stream directly from this phone via RootEncoder! */
     fun startDirectRtmpLive(): Boolean {
-        val url = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty().trim()
-        val key = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_STREAM_KEY).orEmpty().trim()
+        val url = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty()
+        val key = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_STREAM_KEY).orEmpty()
         if (RtmpStreamingService.buildRtmpEndpoint(url, key) == null) {
             _liveState.value = _liveState.value.copy(
-                statusBanner = "ยังไม่ได้ตั้งค่า RTMP URL (ไปที่แท็บ Platforms → Custom RTMP แล้วกดบันทึก)"
+                statusBanner = "ยังไม่ได้ตั้งค่า RTMP URL (ไปที่แท็บ Platforms → RTMP แล้วกดบันทึก)"
+            )
+            return false
+        }
+        if (!RtmpStreamingService.hasValidStreamConfig(url, key)) {
+            _liveState.value = _liveState.value.copy(
+                statusBanner = "ยังไม่ได้ใส่ Stream Key! คัดลอก Stream Key จาก Facebook Live Producer / YouTube Studio แล้วกดบันทึกก่อนครับ"
             )
             return false
         }
 
         val q = _quality.value
         val (w, h) = when (q.resolution) {
-            "480p" -> if (q.isLandscapeOutput) 854 to 480 else 480 to 854
+            "480p" -> if (q.isLandscapeOutput) 848 to 480 else 480 to 848
             "1080p" -> if (q.isLandscapeOutput) 1920 to 1080 else 1080 to 1920
             else -> if (q.isLandscapeOutput) 1280 to 720 else 720 to 1280
         }
-        val rotation = if (q.isLandscapeOutput) 0 else 90
 
         _liveState.value = _liveState.value.copy(
             isConnecting = true,
@@ -479,11 +485,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 width = w,
                 height = h,
                 fps = q.fps.coerceIn(15, 30),
-                videoBitrateBps = (q.videoBitrateKbps.coerceIn(800, 6000)) * 1000,
+                videoBitrateBps = (q.videoBitrateKbps.coerceIn(1000, 4500)) * 1000,
                 audioBitrateBps = 128_000,
                 rtmpIngestUrl = url,
                 streamKey = key,
-                rotationDeg = rotation
+                isLandscape = q.isLandscapeOutput
             )
         )
         return true

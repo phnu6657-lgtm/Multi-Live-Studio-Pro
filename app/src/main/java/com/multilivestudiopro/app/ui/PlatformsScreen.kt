@@ -84,6 +84,26 @@ fun PlatformsScreen(vm: StudioViewModel) {
             }
         }
 
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(StudioColors.ActionBlue.copy(alpha = 0.14f))
+                        .border(1.dp, StudioColors.ActionBlueBright.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(Icons.Rounded.Info, contentDescription = null, tint = StudioColors.ActionBlueBright, modifier = Modifier.size(16.dp).padding(top = 1.dp))
+                    Text(
+                        "การล็อกอินเชื่อมต่อแอป Facebook / YouTube ในเครื่องโดยตรงต้องใช้ App ID จาก Meta/Google บนเซิร์ฟเวอร์ — ตอนนี้สามารถไลฟ์เข้า Facebook / YouTube ได้ทันทีด้วยช่องทาง RTMP + Stream Key ด้านล่างครับ",
+                        color = StudioColors.TextPrimary,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+
         if (!authNotice.isNullOrBlank()) {
             item {
                 Row(
@@ -338,24 +358,31 @@ fun PlatformsScreen(vm: StudioViewModel) {
                 )
                 Button(
                     onClick = {
-                        val trimmedUrl = customUrl.trim()
-                        if (trimmedUrl.startsWith("rtmp://", ignoreCase = true) ||
-                            trimmedUrl.startsWith("rtmps://", ignoreCase = true)
-                        ) {
-                            keystore.saveSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL, trimmedUrl)
-                            if (customKey.isNotBlank()) {
-                                keystore.saveSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY, customKey.trim())
-                                customKey = ""
-                            } else {
-                                keystore.removeSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY)
+                        val cleanUrl = customUrl.replace(Regex("\\s+"), "")
+                        val cleanKey = customKey.replace(Regex("\\s+"), "")
+                        val validEndpoint = com.multilivestudiopro.app.core.streaming.RtmpStreamingService
+                            .hasValidStreamConfig(cleanUrl, cleanKey)
+                        when {
+                            !cleanUrl.startsWith("rtmp://", ignoreCase = true) &&
+                                !cleanUrl.startsWith("rtmps://", ignoreCase = true) -> {
+                                savedMsg = "URL ต้องขึ้นต้นด้วย rtmp:// หรือ rtmps://"
                             }
-                            // Auto-select Custom RTMP so user can hit GO LIVE right away
-                            val nextSel = keystore.getSelectedPlatforms() + PlatformType.CUSTOM_RTMP.name
-                            keystore.saveSelectedPlatforms(nextSel)
-                            vm.refreshPlatforms()
-                            savedMsg = "บันทึกเรียบร้อย · กลับหน้า Studio กด GO LIVE → เริ่มไลฟ์ RTMP ได้เลย!"
-                        } else {
-                            savedMsg = "URL ต้องขึ้นต้นด้วย rtmp:// หรือ rtmps://"
+                            !validEndpoint -> {
+                                savedMsg = "ยังไม่ได้ใส่ Stream Key! คัดลอก Stream Key จาก Facebook Live Producer / YouTube Studio มาวางก่อนครับ"
+                            }
+                            else -> {
+                                keystore.saveSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL, cleanUrl)
+                                if (cleanKey.isNotBlank()) {
+                                    keystore.saveSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY, cleanKey)
+                                    customKey = ""
+                                } else {
+                                    keystore.removeSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY)
+                                }
+                                val nextSel = keystore.getSelectedPlatforms() + PlatformType.CUSTOM_RTMP.name
+                                keystore.saveSelectedPlatforms(nextSel)
+                                vm.refreshPlatforms()
+                                savedMsg = "บันทึกเรียบร้อย · กลับหน้า Studio กด GO LIVE → เริ่มไลฟ์ RTMP ได้เลย!"
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth().height(46.dp),
