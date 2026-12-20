@@ -24,52 +24,105 @@ data class PhoneCameraUiState(
     val exposureIndex: Int = 0,
     val minExposure: Int = -2,
     val maxExposure: Int = 2,
-    val targetResolution: Size = Size(1280, 720)
+    val targetResolution: Size = Size(1280, 720),
+    val isSwitchingLens: Boolean = false
 )
 
 /**
  * Manages built-in phone camera as CAM 4 via CameraX.
- * Supports live lens switching, zoom slider, exposure, and tap autofocus.
+ *
+ * Optimizations for fast switching (no long black screen):
+ * - Caches ProcessCameraProvider and reuses the same Preview UseCase & ResolutionSelector.
+ * - Avoids redundant re-binding if the same lens and surface are already active.
+ * - Pre-warms the camera provider right on creation so the first switch is snappy.
  */
 class PhoneCameraManager(private val context: Context) {
 
+    private val mainExecutor = ContextCompat.getMainExecutor(context)
     private var cameraProvider: ProcessCameraProvider? = null
+    private var previewUseCase: Preview? = null
     private var activeCamera: Camera? = null
+    private var boundLensFacing: Int? = null
+    private var boundSurfaceProvider: Preview.SurfaceProvider? = null
 
     private val _state = MutableStateFlow(PhoneCameraUiState())
     val state: StateFlow<PhoneCameraUiState> = _state.asStateFlow()
+
+    init {
+        // Pre-warm ProcessCameraProvider asynchronously so switching/binding is immediate
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
+            runCatching { cameraProvider = future.get() }
+        }, mainExecutor)
+    }
 
     fun bind(
         lifecycleOwner: LifecycleOwner,
         surfaceProvider: Preview.SurfaceProvider,
         lensFacing: Int = _state.value.lensFacing,
-        resolution: Size = _state.value.targetResolution
+        resolution: Size = _state.value.targetResolution,
+        forceRebind: Boolean = false
     ) {
+        // Fast path: already bound to the exact same lens & surface -> instant (0ms)!
+        if (!forceRebind && activeCamera != null && boundLensFacing == lensFacing && boundSurfaceProvider === surfaceProvider) {
+            return
+        }
+
+        val existing = cameraProvider
+        if (existing != null) {
+            bindWithProvider(existing, lifecycleOwner, surfaceProvider, lensFacing, resolution)
+            return
+        }
+
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
-            val provider = future.get()
-            cameraProvider = provider
-            provider.unbindAll()
+            runCatching {
+                val provider = future.get()
+                cameraProvider = provider
+                bindWithProvider(provider, lifecycleOwner, surfaceProvider, lensFacing, resolution)
+            }.onFailure {
+                _state.value = _state.value.copy(isSwitchingLens = false)
+            }
+        }, mainExecutor)
+    }
 
-            val resSelector = ResolutionSelector.Builder()
-                .setResolutionStrategy(
-                    ResolutionStrategy(
-                        resolution,
-                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+    private fun bindWithProvider(
+        provider: ProcessCameraProvider,
+        lifecycleOwner: LifecycleOwner,
+        surfaceProvider: Preview.SurfaceProvider,
+        lensFacing: Int,
+        resolution: Size
+    ) {
+        val reusePreview = previewUseCase ?: Preview.Builder()
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            resolution,
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                        )
                     )
-                ).build()
+                    .build()
+            )
+            .build()
+            .also { previewUseCase = it }
 
-            val preview = Preview.Builder()
-                .setResolutionSelector(resSelector)
-                .build()
-                .also { it.setSurfaceProvider(surfaceProvider) }
+        if (boundSurfaceProvider !== surfaceProvider) {
+            reusePreview.setSurfaceProvider(surfaceProvider)
+            boundSurfaceProvider = surfaceProvider
+        }
 
-            val selector = CameraSelector.Builder()
-                .requireLensFacing(lensFacing)
-                .build()
+        // Only unbind the preview use case (faster than tearing down unrelated pipelines)
+        runCatching { provider.unbind(reusePreview) }
 
-            val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview)
+        val selector = CameraSelector.Builder()
+            .requireLensFacing(lensFacing)
+            .build()
+
+        runCatching {
+            val cam = provider.bindToLifecycle(lifecycleOwner, selector, reusePreview)
             activeCamera = cam
+            boundLensFacing = lensFacing
 
             val zoomState = cam.cameraInfo.zoomState.value
             val expState = cam.cameraInfo.exposureState
@@ -81,9 +134,12 @@ class PhoneCameraManager(private val context: Context) {
                 zoomRatio = zoomState?.zoomRatio ?: 1.0f,
                 minExposure = expState.exposureCompensationRange.lower,
                 maxExposure = expState.exposureCompensationRange.upper,
-                exposureIndex = expState.exposureCompensationIndex
+                exposureIndex = expState.exposureCompensationIndex,
+                isSwitchingLens = false
             )
-        }, ContextCompat.getMainExecutor(context))
+        }.onFailure {
+            _state.value = _state.value.copy(isSwitchingLens = false)
+        }
     }
 
     fun switchCamera(lifecycleOwner: LifecycleOwner, surfaceProvider: Preview.SurfaceProvider) {
@@ -92,7 +148,8 @@ class PhoneCameraManager(private val context: Context) {
         } else {
             CameraSelector.LENS_FACING_BACK
         }
-        bind(lifecycleOwner, surfaceProvider, lensFacing = next)
+        _state.value = _state.value.copy(isSwitchingLens = true)
+        bind(lifecycleOwner, surfaceProvider, lensFacing = next, forceRebind = true)
     }
 
     fun setZoomRatio(ratio: Float) {
@@ -115,7 +172,10 @@ class PhoneCameraManager(private val context: Context) {
     }
 
     fun release() {
-        cameraProvider?.unbindAll()
+        runCatching { cameraProvider?.unbindAll() }
         activeCamera = null
+        boundLensFacing = null
+        boundSurfaceProvider = null
+        previewUseCase = null
     }
 }

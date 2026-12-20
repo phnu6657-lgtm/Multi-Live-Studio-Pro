@@ -32,6 +32,7 @@ import com.multilivestudiopro.app.ui.theme.StudioColors
 fun StudioSheetHost(
     sheet: StudioSheet,
     vm: StudioViewModel,
+    onStartDirectRtmp: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     if (sheet == StudioSheet.NONE) return
@@ -58,7 +59,7 @@ fun StudioSheetHost(
                 StudioSheet.RECORD -> RecordSheetContent(vm)
                 StudioSheet.SETTINGS -> SettingsSheetContent(vm)
                 StudioSheet.USB_INSPECTOR -> UsbInspectorSheetContent(vm)
-                StudioSheet.GO_LIVE -> GoLiveSheetContent(vm, onDismiss)
+                StudioSheet.GO_LIVE -> GoLiveSheetContent(vm, onStartDirectRtmp, onDismiss)
                 StudioSheet.NONE -> Unit
             }
         }
@@ -561,7 +562,11 @@ private fun UsbInspectorSheetContent(vm: StudioViewModel) {
 }
 
 @Composable
-private fun GoLiveSheetContent(vm: StudioViewModel, onDismiss: () -> Unit) {
+private fun GoLiveSheetContent(
+    vm: StudioViewModel,
+    onStartDirectRtmp: () -> Unit,
+    onDismiss: () -> Unit
+) {
     val live by vm.liveState.collectAsState()
     val platforms by vm.platforms.collectAsState()
     val cards by vm.usbCards.collectAsState()
@@ -570,17 +575,10 @@ private fun GoLiveSheetContent(vm: StudioViewModel, onDismiss: () -> Unit) {
 
     val selected = platforms.filter { it.selected }
     val readyCount = selected.count { it.connected }
+    val hasRtmp = vm.hasCustomRtmpConfigured()
     var broadcastTitle by remember { mutableStateOf("ถ่ายทอดสด Multi Live Studio Pro") }
 
-    SheetHeader("เริ่มไลฟ์หลายแพลตฟอร์มพร้อมกัน", "สร้างไลฟ์ให้อัตโนมัติ แอปไหนหลุดจะแจ้งชื่อชัด ๆ และแอปที่เหลือจะไลฟ์ต่อได้")
-
-    OutlinedTextField(
-        value = broadcastTitle,
-        onValueChange = { broadcastTitle = it },
-        label = { Text("ชื่อไลฟ์ (สร้างอัตโนมัติทุกแอปที่เลือก)") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-    )
+    SheetHeader("เริ่มไลฟ์สด", "ไลฟ์ตรงผ่าน RTMP/RTMPS ได้ทันที หรือสร้างห้องไลฟ์อัตโนมัติผ่าน OAuth")
 
     CheckItem(
         ok = live.networkConnected,
@@ -588,14 +586,58 @@ private fun GoLiveSheetContent(vm: StudioViewModel, onDismiss: () -> Unit) {
         detail = "${live.networkTypeLabel} (${if (live.networkConnected) "พร้อมส่งสัญญาณ" else "ออฟไลน์"})"
     )
     CheckItem(
-        ok = readyCount > 0,
-        title = "แพลตฟอร์มที่พร้อมไลฟ์ ($readyCount/${selected.size})",
-        detail = if (selected.isNotEmpty()) selected.joinToString(" + ") { it.platform.displayName } else "ยังไม่ได้เลือกแพลตฟอร์ม"
+        ok = hasRtmp || readyCount > 0,
+        title = "ปลายทางไลฟ์ (${if (hasRtmp) "RTMP พร้อม" else "$readyCount/${selected.size}"})",
+        detail = when {
+            hasRtmp -> "ตั้งค่า RTMP / RTMPS URL แล้ว — กดปุ่มสีแดงด้านล่างเพื่อไลฟ์สดจริงได้ทันที"
+            selected.isNotEmpty() -> selected.joinToString(" + ") { it.platform.displayName }
+            else -> "ไปที่แท็บ Platforms เพื่อใส่ RTMP URL / Stream Key (Facebook / YouTube)"
+        }
     )
     CheckItem(
         ok = true,
-        title = "สัญญาณภาพ",
-        detail = "กล้องโทรศัพท์ (CameraX) + USB Capture ${cards.size}/3 ตัว"
+        title = "สัญญาณภาพและเสียง",
+        detail = "กล้องโทรศัพท์ + ไมโครโฟน (RootEncoder H.264/AAC) · USB ${cards.size}/3"
+    )
+
+    val banner = live.statusBanner
+    if (!banner.isNullOrBlank() && banner != "Stopped" && banner != "Idle") {
+        Text(
+            banner,
+            color = if (live.isLiveConfirmed) StudioColors.OnAirGreenBright else StudioColors.WarnAmberBright,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium
+        )
+    }
+
+    Button(
+        onClick = {
+            onStartDirectRtmp()
+            onDismiss()
+        },
+        enabled = hasRtmp && live.networkConnected && !live.isConnecting,
+        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.LiveRed),
+        modifier = Modifier.fillMaxWidth().height(50.dp),
+        shape = RoundedCornerShape(10.dp)
+    ) {
+        Icon(Icons.Rounded.Sensors, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            when {
+                live.isConnecting -> "กำลังเชื่อมต่อ RTMP..."
+                hasRtmp -> "เริ่มไลฟ์สด RTMP ตอนนี้เลย"
+                else -> "กรุณาตั้งค่า RTMP ในแท็บ Platforms ก่อน"
+            },
+            fontWeight = FontWeight.Bold
+        )
+    }
+
+    OutlinedTextField(
+        value = broadcastTitle,
+        onValueChange = { broadcastTitle = it },
+        label = { Text("ชื่อไลฟ์ (สำหรับสร้างไลฟ์อัตโนมัติผ่าน OAuth)") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
     )
 
     if (results.isNotEmpty()) {
@@ -628,23 +670,22 @@ private fun GoLiveSheetContent(vm: StudioViewModel, onDismiss: () -> Unit) {
         }
     }
 
-    Button(
+    OutlinedButton(
         onClick = { vm.createAutoBroadcastsForSelected(broadcastTitle) },
-        enabled = !creating && selected.isNotEmpty(),
-        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.ActionBlue),
-        modifier = Modifier.fillMaxWidth().height(48.dp),
+        enabled = !creating && selected.any { it.platform != com.multilivestudiopro.app.core.platforms.PlatformType.CUSTOM_RTMP },
+        modifier = Modifier.fillMaxWidth().height(44.dp),
         shape = RoundedCornerShape(10.dp)
     ) {
         Text(
-            if (creating) "กำลังสร้างไลฟ์ทุกแอปที่เลือก..." else "สร้างไลฟ์อัตโนมัติทุกแอปที่เลือก",
-            fontWeight = FontWeight.Bold
+            if (creating) "กำลังสร้างไลฟ์ OAuth..." else "สร้างไลฟ์อัตโนมัติผ่านบัญชีที่ล็อกอิน (OAuth)",
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp
         )
     }
 
-    OutlinedButton(
+    TextButton(
         onClick = { onDismiss() },
-        modifier = Modifier.fillMaxWidth().height(42.dp),
-        shape = RoundedCornerShape(10.dp)
+        modifier = Modifier.fillMaxWidth()
     ) {
         Text("ปิด", fontWeight = FontWeight.SemiBold)
     }

@@ -29,8 +29,11 @@ android {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
 
-        // Non-secret public backend URL configured via local.properties
-        val relayBaseUrl = localProperties.getProperty("RELAY_BASE_URL", "https://your-relay-server.example.com")
+        // Non-secret public backend URL configured via local.properties (also editable inside the app)
+        val relayBaseUrl = localProperties.getProperty(
+            "RELAY_BASE_URL",
+            "https://ais-pre-l7hsbqiksblbfueicpfngz-1026313166329.asia-northeast1.run.app"
+        )
         buildConfigField("String", "RELAY_BASE_URL", "\"$relayBaseUrl\"")
     }
 
@@ -111,9 +114,8 @@ dependencies {
     // NOTE 1: To compile native libuvc/libusb into libmlsp_uvc.so, place sources in
     // app/src/main/cpp/third_party/{libuvc,libusb} and add externalNativeBuild CMake block.
     //
-    // NOTE 2: To enable full FLV/RTMP/RTMPS packetization in RtmpClientBridge.kt,
-    // uncomment RootEncoder (JitPack is configured in settings.gradle.kts):
-    // implementation("com.github.pedroSG94.RootEncoder:library:2.5.4")
+    // Full real FLV/RTMP/RTMPS H.264 + AAC streaming engine (JitPack configured in settings.gradle.kts)
+    implementation("com.github.pedroSG94.RootEncoder:library:2.5.4")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

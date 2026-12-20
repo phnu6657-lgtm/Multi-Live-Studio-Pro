@@ -30,6 +30,7 @@ private enum class StudioNavDestination(val label: String, val icon: ImageVector
  * Adaptive navigation shell:
  * - Portrait: sleek bottom NavigationBar
  * - Landscape: compact left NavigationRail so the 16:9 Program Monitor stays tall and clear!
+ * - Hides navigation chrome in Fullscreen camera preview so 100% of the screen shows the live feed.
  * - Automatically returns to Platforms tab after OAuth deep-link callback completes.
  */
 @Composable
@@ -40,7 +41,9 @@ fun MainNavigationHost(
 ) {
     val vm: StudioViewModel = viewModel()
     var current by remember { mutableStateOf(StudioNavDestination.STUDIO) }
+    val fullScreenCam by vm.fullScreenCamera.collectAsState()
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val hideNav = current == StudioNavDestination.STUDIO && fullScreenCam != null
 
     LaunchedEffect(oauthEvent?.timestamp) {
         if (oauthEvent != null) {
@@ -51,7 +54,6 @@ fun MainNavigationHost(
                 accountName = oauthEvent.account,
                 liveCapable = oauthEvent.liveCapable
             )
-            // Always return automatically to Platform Selection screen after login!
             current = StudioNavDestination.PLATFORMS
             onOAuthEventConsumed()
         }
@@ -72,7 +74,9 @@ fun MainNavigationHost(
         }
     }
 
-    if (isLandscape) {
+    if (hideNav) {
+        content(Modifier.fillMaxSize())
+    } else if (isLandscape) {
         Row(modifier = Modifier.fillMaxSize().background(StudioColors.Canvas)) {
             NavigationRail(
                 containerColor = StudioColors.Surface,

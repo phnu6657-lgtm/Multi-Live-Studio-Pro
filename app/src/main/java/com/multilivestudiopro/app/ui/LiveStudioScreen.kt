@@ -5,6 +5,9 @@ import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.SurfaceTexture
+import android.os.Build
+import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
@@ -14,7 +17,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,6 +25,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -35,13 +38,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.multilivestudiopro.app.core.camera.PhoneCameraManager
 import com.multilivestudiopro.app.core.mixer.CameraSource
 import com.multilivestudiopro.app.core.mixer.TransitionMode
+import com.multilivestudiopro.app.core.streaming.RtmpStreamingService
 import com.multilivestudiopro.app.core.usb.UsbCaptureCardState
 import com.multilivestudiopro.app.ui.theme.StudioColors
 
@@ -76,21 +78,74 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var pendingStartLiveAfterPerm by remember { mutableStateOf(false) }
+
+    val rtmpActive = liveState.isConnecting || liveState.isLiveConfirmed
+
     val cameraPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> hasCameraPermission = granted }
 
-    LaunchedEffect(activeCam, hasCameraPermission, previewViewRef) {
-        val view = previewViewRef ?: return@LaunchedEffect
-        if (activeCam == CameraSource.PHONE && hasCameraPermission) {
-            phoneCameraManager.bind(lifecycleOwner, view.surfaceProvider)
-        } else if (activeCam != CameraSource.PHONE) {
+    val livePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val camOk = perms[Manifest.permission.CAMERA] ?: hasCameraPermission
+        val micOk = perms[Manifest.permission.RECORD_AUDIO] ?: hasMicPermission
+        hasCameraPermission = camOk
+        hasMicPermission = micOk
+        if (pendingStartLiveAfterPerm) {
+            pendingStartLiveAfterPerm = false
+            if (camOk && micOk) {
+                phoneCameraManager.release()
+                vm.startDirectRtmpLive()
+            }
+        }
+    }
+
+    val startRtmpWithPermissions: () -> Unit = {
+        val camOk = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val micOk = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        hasCameraPermission = camOk
+        hasMicPermission = micOk
+        if (camOk && micOk) {
             phoneCameraManager.release()
+            vm.startDirectRtmpLive()
+        } else {
+            pendingStartLiveAfterPerm = true
+            val needed = buildList {
+                if (!camOk) add(Manifest.permission.CAMERA)
+                if (!micOk) add(Manifest.permission.RECORD_AUDIO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }.toTypedArray()
+            livePermLauncher.launch(needed)
+        }
+    }
+
+    // Keep CameraX bound in standby; release cleanly while RootEncoder RTMP owns the hardware camera!
+    LaunchedEffect(hasCameraPermission, previewViewRef, rtmpActive) {
+        if (rtmpActive) {
+            phoneCameraManager.release()
+            return@LaunchedEffect
+        }
+        val view = previewViewRef ?: return@LaunchedEffect
+        if (hasCameraPermission) {
+            phoneCameraManager.bind(lifecycleOwner, view.surfaceProvider)
         }
     }
 
     DisposableEffect(Unit) {
-        onDispose { phoneCameraManager.release() }
+        onDispose {
+            RtmpStreamingService.detachPreviewSurface()
+            phoneCameraManager.release()
+        }
     }
 
     val togglePhoneOrientation: () -> Unit = {
@@ -105,37 +160,56 @@ fun LiveStudioScreen(vm: StudioViewModel) {
         }
     }
 
+    val isFullScreen = fullScreenCam != null
+    val displayedCam = fullScreenCam ?: activeCam
+
     val monitorComposable: @Composable (Modifier) -> Unit = { mod ->
         ProgramMonitorCard(
-            activeCam = activeCam,
+            activeCam = displayedCam,
             prevCam = prevCam,
             usbCards = usbCards,
             hasCameraPermission = hasCameraPermission,
             zoomRatio = phoneCamState.zoomRatio,
+            minZoom = phoneCamState.minZoom,
+            maxZoom = phoneCamState.maxZoom.coerceAtLeast(phoneCamState.minZoom + 0.1f),
             exposureIndex = phoneCamState.exposureIndex,
             minExposure = phoneCamState.minExposure,
             maxExposure = phoneCamState.maxExposure,
             isRecording = recordState.isRecording,
             recordElapsedSec = recordState.elapsedSec,
             isLiveConfirmed = liveState.isLiveConfirmed,
+            isConnecting = liveState.isConnecting,
             liveElapsedSec = liveState.elapsedSec,
+            isFullScreen = isFullScreen,
+            isSwitchingLens = phoneCamState.isSwitchingLens,
             logo = logo,
             textItems = textItems,
             commentConfig = commentConfig,
             onPreviewViewReady = { previewViewRef = it },
             onRequestCameraPermission = { cameraPermLauncher.launch(Manifest.permission.CAMERA) },
+            onZoomChange = { phoneCameraManager.setZoomRatio(it) },
             onFlipLens = {
-                previewViewRef?.let { phoneCameraManager.switchCamera(lifecycleOwner, it.surfaceProvider) }
+                if (rtmpActive) {
+                    RtmpStreamingService.flipCamera()
+                } else {
+                    previewViewRef?.let { phoneCameraManager.switchCamera(lifecycleOwner, it.surfaceProvider) }
+                }
             },
             onTapFocus = { nx, ny -> phoneCameraManager.triggerAutoFocus(nx, ny) },
             onExposureChange = { delta -> phoneCameraManager.setExposure(phoneCamState.exposureIndex + delta) },
             onOpenUsbInspector = { vm.openSheet(StudioSheet.USB_INSPECTOR) },
-            onOpenFullScreen = { vm.openFullScreen(activeCam) },
-            onDragLogo = { dx, dy ->
-                vm.updateLogo {
-                    it.copy(
-                        xFraction = (it.xFraction + dx).coerceIn(0f, 0.85f),
-                        yFraction = (it.yFraction + dy).coerceIn(0f, 0.85f)
+            onToggleFullScreen = {
+                if (isFullScreen) vm.openFullScreen(null) else vm.openFullScreen(activeCam)
+            },
+            onTransformLogo = { dx, dy, zoom, rotDelta ->
+                val safeZoom = if (zoom.isFinite()) zoom.coerceIn(0.5f, 2.0f) else 1f
+                val safeRot = if (rotDelta.isFinite()) rotDelta else 0f
+                vm.updateLogo { cur ->
+                    cur.copy(
+                        xFraction = (cur.xFraction + dx).coerceIn(0f, 0.88f),
+                        yFraction = (cur.yFraction + dy).coerceIn(0f, 0.88f),
+                        sizeDp = (cur.sizeDp * safeZoom).coerceIn(36f, 260f),
+                        rotationDeg = (cur.rotationDeg + safeRot) % 360f
                     )
                 }
             },
@@ -151,21 +225,15 @@ fun LiveStudioScreen(vm: StudioViewModel) {
         )
     }
 
-    val zoomBarComposable: @Composable () -> Unit = {
-        ZoomControlStrip(
-            zoomRatio = phoneCamState.zoomRatio,
-            minZoom = phoneCamState.minZoom,
-            maxZoom = phoneCamState.maxZoom.coerceAtLeast(phoneCamState.minZoom + 0.1f),
-            onZoomChange = { phoneCameraManager.setZoomRatio(it) }
-        )
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(StudioColors.Canvas)
     ) {
-        if (isLandscape) {
+        if (isFullScreen) {
+            // === TRUE FULL-SCREEN LIVE PREVIEW (same live surface — NEVER black!) ===
+            monitorComposable(Modifier.fillMaxSize())
+        } else if (isLandscape) {
             // === PRO LANDSCAPE BROADCAST CONTROL ROOM ===
             Row(
                 modifier = Modifier
@@ -173,7 +241,7 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Main left monitor column (always large & unobstructed!)
+                // Main left monitor column (Zoom now lives directly inside the monitor!)
                 Column(
                     modifier = Modifier.weight(1.75f).fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -187,8 +255,17 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                         onRotateClick = togglePhoneOrientation,
                         compact = true
                     )
+                    val banner = liveState.statusBanner
+                    if (!banner.isNullOrBlank() && banner != "Stopped" && banner != "Idle") {
+                        Text(
+                            banner,
+                            color = if (liveState.isLiveConfirmed) StudioColors.OnAirGreenBright else Color(0xFFFCA5A5),
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     monitorComposable(Modifier.weight(1f).fillMaxWidth())
-                    zoomBarComposable()
                 }
 
                 // Right vertical broadcast deck (compact + scrollable for any phone height)
@@ -203,7 +280,6 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                         .padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // 2x2 Camera Switcher Pads
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             CameraPad(CameraSource.CAM1, activeCam, prevCam, usbCards, { vm.switchCamera(CameraSource.CAM1) }, { vm.openFullScreen(CameraSource.CAM1) }, Modifier.weight(1f), 44)
@@ -215,7 +291,6 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                         }
                     }
 
-                    // Transition toggle
                     TransitionButton(
                         mode = quality.transitionMode,
                         fadeMs = quality.fadeDurationMs,
@@ -223,7 +298,6 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                         modifier = Modifier.fillMaxWidth().height(32.dp)
                     )
 
-                    // Compact 2x3 Tool Grid
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             ToolTile(Icons.Rounded.Image, "LOGO", logo.enabled && logo.uri != null, { vm.openSheet(StudioSheet.LOGO) }, Modifier.weight(1f), 42)
@@ -237,9 +311,9 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                         }
                     }
 
-                    // Primary GO LIVE / STOP LIVE trigger
                     GoLiveButton(
                         isLive = liveState.isLiveConfirmed,
+                        isConnecting = liveState.isConnecting,
                         onGoLive = { vm.openSheet(StudioSheet.GO_LIVE) },
                         onStop = { vm.stopLiveSession() },
                         modifier = Modifier.fillMaxWidth().height(44.dp)
@@ -281,11 +355,8 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                     }
                 }
 
-                // Program Monitor
+                // Program Monitor (Zoom slider lives cleanly INSIDE the monitor!)
                 monitorComposable(Modifier.weight(1f).fillMaxWidth())
-
-                // Zoom Bar directly on main screen
-                zoomBarComposable()
 
                 // 4-Camera Switcher Strip
                 Row(
@@ -333,6 +404,7 @@ fun LiveStudioScreen(vm: StudioViewModel) {
                     )
                     GoLiveButton(
                         isLive = liveState.isLiveConfirmed,
+                        isConnecting = liveState.isConnecting,
                         onGoLive = { vm.openSheet(StudioSheet.GO_LIVE) },
                         onStop = { vm.stopLiveSession() },
                         modifier = Modifier.weight(1.6f).height(50.dp)
@@ -343,49 +415,12 @@ fun LiveStudioScreen(vm: StudioViewModel) {
     }
 
     // Modal Bottom Sheets for every studio tool
-    StudioSheetHost(sheet = activeSheet, vm = vm, onDismiss = { vm.closeSheet() })
-
-    // Full-screen single camera preview dialog
-    fullScreenCam?.let { fs ->
-        Dialog(
-            onDismissRequest = { vm.openFullScreen(null) },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black)
-                    .padding(16.dp)
-            ) {
-                Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("${fs.name} Full Preview", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    val card = usbCards.find { "CAM${it.slot}" == fs.name }
-                    Text(
-                        when {
-                            fs == CameraSource.PHONE -> "Active CameraX lens view"
-                            card != null -> "${card.productName} · ${card.vendorIdHex}:${card.productIdHex} · ${card.activeProfile?.label ?: ""}"
-                            else -> "No USB HDMI Capture Card connected on ${fs.name}"
-                        },
-                        color = StudioColors.TextSecondary,
-                        fontSize = 13.sp
-                    )
-                }
-                IconButton(
-                    onClick = { vm.openFullScreen(null) },
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .clip(CircleShape)
-                        .background(StudioColors.SurfaceElevated)
-                ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
-                }
-            }
-        }
-    }
+    StudioSheetHost(
+        sheet = activeSheet,
+        vm = vm,
+        onStartDirectRtmp = startRtmpWithPermissions,
+        onDismiss = { vm.closeSheet() }
+    )
 }
 
 @Composable
@@ -422,35 +457,30 @@ private fun StudioTopHeader(
             )
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(StudioColors.SurfaceElevated)
+                .border(1.dp, StudioColors.Hairline, RoundedCornerShape(8.dp))
+                .clickable { onRotateClick() }
+                .padding(horizontal = 10.dp, vertical = 6.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(StudioColors.SurfaceElevated)
-                    .border(1.dp, StudioColors.Hairline, RoundedCornerShape(8.dp))
-                    .clickable { onRotateClick() }
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.ScreenRotation,
-                        contentDescription = "Rotate orientation",
-                        tint = StudioColors.ActionBlueBright,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Text(
-                        text = if (isLandscape) "9:16" else "16:9",
-                        color = StudioColors.TextPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
+                Icon(
+                    Icons.Rounded.ScreenRotation,
+                    contentDescription = "Rotate orientation",
+                    tint = StudioColors.ActionBlueBright,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = if (isLandscape) "9:16" else "16:9",
+                    color = StudioColors.TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }
@@ -463,110 +493,170 @@ private fun ProgramMonitorCard(
     usbCards: List<UsbCaptureCardState>,
     hasCameraPermission: Boolean,
     zoomRatio: Float,
+    minZoom: Float,
+    maxZoom: Float,
     exposureIndex: Int,
     minExposure: Int,
     maxExposure: Int,
     isRecording: Boolean,
     recordElapsedSec: Long,
     isLiveConfirmed: Boolean,
+    isConnecting: Boolean,
     liveElapsedSec: Long,
+    isFullScreen: Boolean,
+    isSwitchingLens: Boolean,
     logo: StudioLogoState,
     textItems: List<StudioTextItem>,
     commentConfig: StudioCommentOverlayConfig,
     onPreviewViewReady: (PreviewView) -> Unit,
     onRequestCameraPermission: () -> Unit,
+    onZoomChange: (Float) -> Unit,
     onFlipLens: () -> Unit,
     onTapFocus: (Float, Float) -> Unit,
     onExposureChange: (Int) -> Unit,
     onOpenUsbInspector: () -> Unit,
-    onOpenFullScreen: () -> Unit,
-    onDragLogo: (Float, Float) -> Unit,
+    onToggleFullScreen: () -> Unit,
+    onTransformLogo: (Float, Float, Float, Float) -> Unit,
     onDragText: (String, Float, Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val cornerShape = if (isFullScreen) RoundedCornerShape(0.dp) else RoundedCornerShape(12.dp)
+
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(cornerShape)
             .background(StudioColors.Surface)
-            .border(
-                width = 2.dp,
-                color = if (isLiveConfirmed) StudioColors.LiveRed else StudioColors.OnAirGreen,
-                shape = RoundedCornerShape(12.dp)
+            .then(
+                if (isFullScreen) Modifier
+                else Modifier.border(
+                    width = 2.dp,
+                    color = if (isLiveConfirmed) StudioColors.LiveRed else StudioColors.OnAirGreen,
+                    shape = cornerShape
+                )
             )
     ) {
-        if (activeCam == CameraSource.PHONE) {
-            if (hasCameraPermission) {
-                AndroidView(
-                    factory = { ctx ->
-                        PreviewView(ctx).apply {
-                            scaleType = PreviewView.ScaleType.FILL_CENTER
-                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                            onPreviewViewReady(this)
+        // Use RtmpStreamingService TextureView preview when LIVE/CONNECTING; CameraX PreviewView in standby!
+        if (hasCameraPermission && (isLiveConfirmed || isConnecting)) {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                                RtmpStreamingService.attachPreviewSurface(this@apply)
+                            }
+                            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
+                            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                                RtmpStreamingService.detachPreviewSurface()
+                                return true
+                            }
+                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
                         }
-                    },
-                    update = { onPreviewViewReady(it) },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
+                        if (isAvailable) {
+                            RtmpStreamingService.attachPreviewSurface(this)
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(if (activeCam == CameraSource.PHONE) 1f else 0f)
+            )
+        } else if (hasCameraPermission) {
+            AndroidView(
+                factory = { ctx ->
+                    PreviewView(ctx).apply {
+                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                        onPreviewViewReady(this)
+                    }
+                },
+                update = { onPreviewViewReady(it) },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(if (activeCam == CameraSource.PHONE) 1f else 0f)
+                    .pointerInput(activeCam) {
+                        if (activeCam == CameraSource.PHONE) {
                             detectTapGestures { offset ->
                                 val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                 val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
                                 onTapFocus(nx, ny)
                             }
                         }
-                )
-            } else {
-                Column(
-                    modifier = Modifier.align(Alignment.Center).padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(Icons.Rounded.VideocamOff, contentDescription = null, tint = StudioColors.TextMuted, modifier = Modifier.size(36.dp))
-                    Text("ต้องอนุญาตสิทธิ์กล้องโทรศัพท์", color = Color.White, fontWeight = FontWeight.SemiBold)
-                    Button(
-                        onClick = onRequestCameraPermission,
-                        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.ActionBlue),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text("เปิดกล้องโทรศัพท์")
                     }
-                }
-            }
-        } else {
-            val matched = usbCards.find { "CAM${it.slot}" == activeCam.name }
+            )
+        }
+
+        // Camera permission prompt or USB placeholder layered cleanly over hidden PreviewView
+        if (activeCam == CameraSource.PHONE && !hasCameraPermission) {
             Column(
                 modifier = Modifier.align(Alignment.Center).padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Rounded.Usb, contentDescription = null, tint = StudioColors.TextMuted, modifier = Modifier.size(34.dp))
-                Text(
-                    if (matched != null) "${activeCam.name} · ${matched.productName}" else "${activeCam.name} · No Capture Card",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
-                )
-                Text(
-                    if (matched != null) {
-                        "${matched.vendorIdHex}:${matched.productIdHex} · รอเปิด libmlsp_uvc.so เพื่อถอดรหัสภาพ HDMI"
-                    } else {
-                        "เสียบ HDMI Capture Card ผ่าน USB OTG Hub หรือกด PHONE"
-                    },
-                    color = StudioColors.TextSecondary,
-                    fontSize = 12.sp
-                )
-                OutlinedButton(onClick = onOpenUsbInspector) {
-                    Text("Inspect USB Bus", fontSize = 11.sp)
+                Icon(Icons.Rounded.VideocamOff, contentDescription = null, tint = StudioColors.TextMuted, modifier = Modifier.size(36.dp))
+                Text("ต้องอนุญาตสิทธิ์กล้องโทรศัพท์", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Button(
+                    onClick = onRequestCameraPermission,
+                    colors = ButtonDefaults.buttonColors(containerColor = StudioColors.ActionBlue),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("เปิดกล้องโทรศัพท์")
+                }
+            }
+        } else if (activeCam != CameraSource.PHONE) {
+            val matched = usbCards.find { "CAM${it.slot}" == activeCam.name }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(StudioColors.Surface),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.Usb, contentDescription = null, tint = StudioColors.TextMuted, modifier = Modifier.size(34.dp))
+                    Text(
+                        if (matched != null) "${activeCam.name} · ${matched.productName}" else "${activeCam.name} · No Capture Card",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        if (matched != null) {
+                            "${matched.vendorIdHex}:${matched.productIdHex} · รอเปิด libmlsp_uvc.so เพื่อถอดรหัสภาพ HDMI"
+                        } else {
+                            "เสียบ HDMI Capture Card ผ่าน USB OTG Hub หรือกด PHONE"
+                        },
+                        color = StudioColors.TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    OutlinedButton(onClick = onOpenUsbInspector) {
+                        Text("Inspect USB Bus", fontSize = 11.sp)
+                    }
                 }
             }
         }
 
-        // Real interactive Logo, Thai/English Text, and Comment Layout Overlays
+        // Brief sleek indicator when flipping front/back lens
+        if (isSwitchingLens && activeCam == CameraSource.PHONE) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0x9907090D))
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text("กำลังสลับกล้อง...", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // Real interactive Logo (pinch to resize/rotate + drag!), Text, and Comment Layout Overlays
         StudioOverlayLayer(
             logo = logo,
             textItems = textItems,
             commentConfig = commentConfig,
-            onDragLogo = onDragLogo,
+            onTransformLogo = onTransformLogo,
             onDragText = onDragText,
             modifier = Modifier.fillMaxSize()
         )
@@ -592,7 +682,7 @@ private fun ProgramMonitorCard(
             Text("PREV ${prevCam.name}", color = StudioColors.TextSecondary, fontSize = 10.sp)
         }
 
-        // Top-right REC badge + quick controls
+        // Top-right REC badge + Flip Lens + Fullscreen Expand/Collapse
         Row(
             modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -611,37 +701,87 @@ private fun ProgramMonitorCard(
             if (activeCam == CameraSource.PHONE && hasCameraPermission) {
                 MonitorIconButton(Icons.Rounded.Cameraswitch, "Flip lens", onFlipLens)
             }
-            MonitorIconButton(Icons.Rounded.Fullscreen, "Full screen", onOpenFullScreen)
+            MonitorIconButton(
+                if (isFullScreen) Icons.Rounded.CloseFullscreen else Icons.Rounded.Fullscreen,
+                if (isFullScreen) "Exit full screen" else "Full screen",
+                onToggleFullScreen
+            )
         }
 
-        // Bottom-right Exposure EV quick control when PHONE camera active
+        // Bottom overlay bar INSIDE the screen: Zoom Slider + Exposure EV
         if (activeCam == CameraSource.PHONE && hasCameraPermission) {
             Row(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(8.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xB807090D))
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    "−",
-                    color = if (exposureIndex > minExposure) Color.White else StudioColors.TextMuted,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { onExposureChange(-1) }.padding(horizontal = 6.dp, vertical = 2.dp)
-                )
-                Text("EV $exposureIndex", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "+",
-                    color = if (exposureIndex < maxExposure) Color.White else StudioColors.TextMuted,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { onExposureChange(1) }.padding(horizontal = 6.dp, vertical = 2.dp)
-                )
-                Text("· ${"%.1f".format(zoomRatio)}x", color = StudioColors.TextSecondary, fontSize = 10.sp)
+                // Translucent in-screen Zoom control
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xA607090D))
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(
+                        onClick = { onZoomChange((zoomRatio - 0.25f).coerceAtLeast(minZoom)) },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(Icons.Rounded.Remove, contentDescription = "Zoom out", tint = Color.White, modifier = Modifier.size(16.dp))
+                    }
+                    Slider(
+                        value = zoomRatio.coerceIn(minZoom, maxZoom),
+                        onValueChange = onZoomChange,
+                        valueRange = minZoom..maxZoom,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { onZoomChange((zoomRatio + 0.25f).coerceAtMost(maxZoom)) },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Zoom in", tint = Color.White, modifier = Modifier.size(16.dp))
+                    }
+                    Text(
+                        text = "${"%.1f".format(zoomRatio)}x",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(end = 4.dp)
+                    )
+                }
+
+                // Compact EV control beside zoom
+                Row(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xA607090D))
+                        .padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        "−",
+                        color = if (exposureIndex > minExposure) Color.White else StudioColors.TextMuted,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { onExposureChange(-1) }.padding(horizontal = 4.dp)
+                    )
+                    Text("EV$exposureIndex", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "+",
+                        color = if (exposureIndex < maxExposure) Color.White else StudioColors.TextMuted,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { onExposureChange(1) }.padding(horizontal = 4.dp)
+                    )
+                }
             }
         }
     }
@@ -658,52 +798,6 @@ private fun MonitorIconButton(icon: ImageVector, desc: String, onClick: () -> Un
         contentAlignment = Alignment.Center
     ) {
         Icon(icon, contentDescription = desc, tint = Color.White, modifier = Modifier.size(18.dp))
-    }
-}
-
-@Composable
-private fun ZoomControlStrip(
-    zoomRatio: Float,
-    minZoom: Float,
-    maxZoom: Float,
-    onZoomChange: (Float) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(40.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(StudioColors.Surface)
-            .border(1.dp, StudioColors.Hairline, RoundedCornerShape(10.dp))
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        IconButton(
-            onClick = { onZoomChange((zoomRatio - 0.25f).coerceAtLeast(minZoom)) },
-            modifier = Modifier.size(32.dp)
-        ) {
-            Icon(Icons.Rounded.Remove, contentDescription = "Zoom out", tint = Color.White, modifier = Modifier.size(18.dp))
-        }
-        Slider(
-            value = zoomRatio.coerceIn(minZoom, maxZoom),
-            onValueChange = onZoomChange,
-            valueRange = minZoom..maxZoom,
-            modifier = Modifier.weight(1f)
-        )
-        IconButton(
-            onClick = { onZoomChange((zoomRatio + 0.25f).coerceAtMost(maxZoom)) },
-            modifier = Modifier.size(32.dp)
-        ) {
-            Icon(Icons.Rounded.Add, contentDescription = "Zoom in", tint = Color.White, modifier = Modifier.size(18.dp))
-        }
-        Text(
-            text = "${"%.1f".format(zoomRatio)}x",
-            color = StudioColors.TextPrimary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.width(34.dp)
-        )
     }
 }
 
@@ -846,20 +940,22 @@ private fun TransitionButton(
 @Composable
 private fun GoLiveButton(
     isLive: Boolean,
+    isConnecting: Boolean = false,
     onGoLive: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val brush = if (isLive) {
-        Brush.horizontalGradient(listOf(Color(0xFF991B1B), Color(0xFFDC2626)))
-    } else {
-        Brush.horizontalGradient(listOf(Color(0xFFDC2626), Color(0xFFEF4444)))
+    val active = isLive || isConnecting
+    val brush = when {
+        isLive -> Brush.horizontalGradient(listOf(Color(0xFF991B1B), Color(0xFFDC2626)))
+        isConnecting -> Brush.horizontalGradient(listOf(Color(0xFFB45309), Color(0xFFD97706)))
+        else -> Brush.horizontalGradient(listOf(Color(0xFFDC2626), Color(0xFFEF4444)))
     }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(brush)
-            .clickable { if (isLive) onStop() else onGoLive() },
+            .clickable { if (active) onStop() else onGoLive() },
         contentAlignment = Alignment.Center
     ) {
         Row(
@@ -867,13 +963,17 @@ private fun GoLiveButton(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
-                if (isLive) Icons.Rounded.Stop else Icons.Rounded.Sensors,
+                if (active) Icons.Rounded.Stop else Icons.Rounded.Sensors,
                 contentDescription = null,
                 tint = Color.White,
                 modifier = Modifier.size(18.dp)
             )
             Text(
-                text = if (isLive) "STOP LIVE" else "GO LIVE",
+                text = when {
+                    isLive -> "STOP LIVE"
+                    isConnecting -> "CANCEL..."
+                    else -> "GO LIVE"
+                },
                 color = Color.White,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.ExtraBold,

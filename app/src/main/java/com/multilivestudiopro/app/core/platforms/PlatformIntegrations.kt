@@ -72,14 +72,29 @@ class PlatformIntegrations(private val keystore: KeystoreManager) {
         PlatformType.CUSTOM_RTMP -> null
     }
 
+    fun getRelayBaseUrl(): String {
+        val saved = keystore.getSecret(KeystoreManager.KEY_RELAY_BASE_URL)?.trim().orEmpty()
+        val raw = if (saved.startsWith("http://") || saved.startsWith("https://")) saved else BuildConfig.RELAY_BASE_URL
+        return raw.trimEnd('/')
+    }
+
+    fun setRelayBaseUrl(url: String) {
+        val clean = url.trim().trimEnd('/')
+        if (clean.isBlank()) {
+            keystore.removeSecret(KeystoreManager.KEY_RELAY_BASE_URL)
+        } else {
+            keystore.saveSecret(KeystoreManager.KEY_RELAY_BASE_URL, clean)
+        }
+    }
+
     fun getInitialStates(): List<PlatformAccountState> {
         val rememberedSelected = keystore.getSelectedPlatforms()
         val fbConnected = keystore.hasSecret(KeystoreManager.KEY_FB_ACCESS_TOKEN)
         val ytConnected = keystore.hasSecret(KeystoreManager.KEY_YT_ACCESS_TOKEN)
         val ttConnected = keystore.hasSecret(KeystoreManager.KEY_TT_ACCESS_TOKEN)
         val ttLiveCapable = keystore.getSecret(KeystoreManager.KEY_TT_LIVE_CAPABLE) == "true"
-        val rtmpReady = keystore.hasSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL) &&
-            keystore.hasSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY)
+        val rtmpUrl = keystore.getSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty().trim()
+        val rtmpReady = rtmpUrl.startsWith("rtmp://", ignoreCase = true) || rtmpUrl.startsWith("rtmps://", ignoreCase = true)
 
         val fbTargetId = keystore.getSecret(KeystoreManager.KEY_FB_TARGET_ID)
         val fbTargetName = keystore.getSecret(KeystoreManager.KEY_FB_TARGET_NAME)
@@ -165,7 +180,7 @@ class PlatformIntegrations(private val keystore: KeystoreManager) {
             val key = sessionKeyFor(platform) ?: return@runCatching emptyList()
             val token = keystore.getSecret(key) ?: return@runCatching emptyList()
             val req = Request.Builder()
-                .url("${BuildConfig.RELAY_BASE_URL}/oauth/targets")
+                .url("${getRelayBaseUrl()}/oauth/targets")
                 .addHeader("Authorization", "Bearer $token")
                 .get()
                 .build()
@@ -202,7 +217,7 @@ class PlatformIntegrations(private val keystore: KeystoreManager) {
                 val token = keystore.getSecret(key) ?: return@runCatching
                 val body = JSONObject().put("targetId", targetId).toString().toRequestBody(jsonMedia)
                 val req = Request.Builder()
-                    .url("${BuildConfig.RELAY_BASE_URL}/oauth/select-target")
+                    .url("${getRelayBaseUrl()}/oauth/select-target")
                     .addHeader("Authorization", "Bearer $token")
                     .post(body)
                     .build()
@@ -231,7 +246,7 @@ class PlatformIntegrations(private val keystore: KeystoreManager) {
         if (!token.isNullOrBlank()) {
             runCatching {
                 val req = Request.Builder()
-                    .url("${BuildConfig.RELAY_BASE_URL}/oauth/logout")
+                    .url("${getRelayBaseUrl()}/oauth/logout")
                     .addHeader("Authorization", "Bearer $token")
                     .post("{}".toRequestBody(jsonMedia))
                     .build()
@@ -280,12 +295,12 @@ class PlatformIntegrations(private val keystore: KeystoreManager) {
                 )
             }
             if (platform == PlatformType.CUSTOM_RTMP) {
-                val ready = keystore.hasSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL) &&
-                    keystore.hasSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY)
+                val url = keystore.getSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty().trim()
+                val ready = url.startsWith("rtmp://", ignoreCase = true) || url.startsWith("rtmps://", ignoreCase = true)
                 return@withContext AutoBroadcastResult(
                     platform = platform,
                     ok = ready,
-                    message = if (ready) "พร้อมส่งออก RTMP สำรองคู่กับแอปอื่น" else "ยังไม่ได้ตั้งค่า RTMP URL / Stream Key"
+                    message = if (ready) "พร้อมส่งออก RTMP ตรงจากโทรศัพท์ทันที (ไม่ต้องผ่าน Relay)" else "ยังไม่ได้ตั้งค่า RTMP / RTMPS URL"
                 )
             }
             val key = sessionKeyFor(platform) ?: return@withContext AutoBroadcastResult(platform, false, message = "Unsupported")
@@ -298,7 +313,7 @@ class PlatformIntegrations(private val keystore: KeystoreManager) {
                     .toString()
                     .toRequestBody(jsonMedia)
                 val req = Request.Builder()
-                    .url("${BuildConfig.RELAY_BASE_URL}/oauth/broadcast/create")
+                    .url("${getRelayBaseUrl()}/oauth/broadcast/create")
                     .addHeader("Authorization", "Bearer $token")
                     .post(body)
                     .build()
@@ -330,10 +345,75 @@ class PlatformIntegrations(private val keystore: KeystoreManager) {
             }
         }
 
+    data class OAuthProbeResult(
+        val canLaunchBrowser: Boolean,
+        val loginUrl: String = "",
+        val message: String = ""
+    )
+
+    /**
+     * Checks whether the configured Backend / Relay Server is reachable and whether
+     * Meta/Google/TikTok OAuth credentials are actually configured on it.
+     */
+    suspend fun checkOAuthReadiness(platform: PlatformType): OAuthProbeResult = withContext(Dispatchers.IO) {
+        val base = getRelayBaseUrl()
+        if (base.contains("example.com", ignoreCase = true) || !base.startsWith("http")) {
+            return@withContext OAuthProbeResult(
+                canLaunchBrowser = false,
+                message = "ยังไม่ได้ตั้งค่า Server URL สำหรับล็อกอิน ${platform.displayName} — ใช้ช่องทาง Custom RTMP (Facebook/YouTube Preset) ด้านล่างเพื่อไลฟ์สดได้ทันทีครับ"
+            )
+        }
+
+        // First probe Express web backend (/api/auth/status)
+        val statusResult = runCatching {
+            val req = Request.Builder().url("$base/api/auth/status").get().build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                JSONObject(resp.body?.string() ?: "{}")
+            }
+        }.getOrNull()
+
+        if (statusResult != null) {
+            val platformsObj = statusResult.optJSONObject("platforms")
+            val entry = platformsObj?.optJSONObject(platform.oauthSlug)
+            val configured = entry?.optBoolean("configured", false) == true
+            if (!configured) {
+                val missingKeyHint = when (platform) {
+                    PlatformType.FACEBOOK -> "META_APP_ID / META_APP_SECRET"
+                    PlatformType.YOUTUBE -> "GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET"
+                    PlatformType.TIKTOK -> "TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET"
+                    PlatformType.CUSTOM_RTMP -> ""
+                }
+                return@withContext OAuthProbeResult(
+                    canLaunchBrowser = false,
+                    message = "ติดต่อเซิร์ฟเวอร์ได้แล้ว แต่ยังไม่ได้ตั้งค่า $missingKeyHint จึงยังล็อกอิน ${platform.displayName} ตรงไม่ได้ · แนะนำใช้ปุ่ม Custom RTMP (Facebook Live Preset) ด้านล่างใส่ Stream Key เพื่อไลฟ์สดได้ทันทีครับ"
+                )
+            }
+            return@withContext OAuthProbeResult(
+                canLaunchBrowser = true,
+                loginUrl = "$base/api/auth/${platform.oauthSlug}/start"
+            )
+        }
+
+        // Otherwise check standalone Relay Server (/api/health)
+        val relayHealth = checkRelayHealth()
+        if (relayHealth.isSuccess) {
+            return@withContext OAuthProbeResult(
+                canLaunchBrowser = true,
+                loginUrl = "$base/oauth/${platform.oauthSlug}/start"
+            )
+        }
+
+        OAuthProbeResult(
+            canLaunchBrowser = false,
+            message = "ติดต่อเซิร์ฟเวอร์ล็อกอินไม่ได้ ($base) · กรุณาตรวจสอบอินเทอร์เน็ต หรือใช้ช่องทาง Custom RTMP ด้านล่างเพื่อไลฟ์สดได้ทันทีครับ"
+        )
+    }
+
     suspend fun checkRelayHealth(): Result<JSONObject> = withContext(Dispatchers.IO) {
         runCatching {
             val req = Request.Builder()
-                .url("${BuildConfig.RELAY_BASE_URL}/api/health")
+                .url("${getRelayBaseUrl()}/api/health")
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->

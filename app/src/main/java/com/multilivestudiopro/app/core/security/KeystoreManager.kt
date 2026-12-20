@@ -66,7 +66,8 @@ class KeystoreManager(context: Context) {
         const val KEY_CUSTOM_RTMP_URL = "custom_rtmp_url"
         const val KEY_CUSTOM_STREAM_KEY = "custom_stream_key"
 
-        // Relay session & remembered multi-platform selection
+        // Relay session, editable backend URL, & remembered multi-platform selection
+        const val KEY_RELAY_BASE_URL = "relay_base_url"
         const val KEY_RELAY_SESSION_TOKEN = "relay_session_token"
         const val KEY_SELECTED_PLATFORMS = "selected_platforms_set"
     }

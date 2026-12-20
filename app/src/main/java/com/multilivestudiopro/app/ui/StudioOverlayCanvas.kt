@@ -3,6 +3,7 @@ package com.multilivestudiopro.app.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -27,15 +28,17 @@ import com.multilivestudiopro.app.ui.theme.StudioColors
 import kotlin.math.roundToInt
 
 /**
- * Renders interactive, finger-draggable Logo, Thai/English Text, and optional
- * Comment Overlay Layout Preview directly over the live Program monitor.
+ * Renders interactive overlays directly over the live Program monitor:
+ * - Logo Overlay: 1-finger drag to move, 2-finger pinch to enlarge/shrink, 2-finger twist to rotate!
+ * - Thai/English Text Overlays: 1-finger drag to move.
+ * - Optional Comment Overlay Layout Preview guide (never fakes live comments).
  */
 @Composable
 fun StudioOverlayLayer(
     logo: StudioLogoState,
     textItems: List<StudioTextItem>,
     commentConfig: StudioCommentOverlayConfig,
-    onDragLogo: (dxFraction: Float, dyFraction: Float) -> Unit,
+    onTransformLogo: (dxFraction: Float, dyFraction: Float, zoomFactor: Float, rotationDelta: Float) -> Unit,
     onDragText: (id: String, dxFraction: Float, dyFraction: Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -46,13 +49,13 @@ fun StudioOverlayLayer(
             .fillMaxSize()
             .onSizeChanged { boxSize = it }
     ) {
-        // Draggable Logo Overlay (PNG/JPG/WebP via Coil)
+        // Pinch-to-resize, 2-finger rotate, & 1-finger drag Logo Overlay (PNG/JPG/WebP)
         if (logo.enabled && logo.uri != null) {
             val offsetX = (logo.xFraction * boxSize.width).roundToInt()
             val offsetY = (logo.yFraction * boxSize.height).roundToInt()
             AsyncImage(
                 model = logo.uri,
-                contentDescription = "Logo Overlay",
+                contentDescription = "Logo Overlay (pinch to resize)",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .offset { IntOffset(offsetX, offsetY) }
@@ -62,11 +65,10 @@ fun StudioOverlayLayer(
                         rotationZ = logo.rotationDeg
                     )
                     .pointerInput(boxSize) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            val dx = dragAmount.x / boxSize.width.coerceAtLeast(1)
-                            val dy = dragAmount.y / boxSize.height.coerceAtLeast(1)
-                            onDragLogo(dx, dy)
+                        detectTransformGestures { _, pan, zoom, rotation ->
+                            val dx = pan.x / boxSize.width.coerceAtLeast(1)
+                            val dy = pan.y / boxSize.height.coerceAtLeast(1)
+                            onTransformLogo(dx, dy, zoom, rotation)
                         }
                     }
             )

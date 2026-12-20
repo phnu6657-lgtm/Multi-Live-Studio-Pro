@@ -20,6 +20,8 @@ import com.multilivestudiopro.app.core.platforms.AutoBroadcastResult
 import com.multilivestudiopro.app.core.platforms.IntegrationStatus
 import com.multilivestudiopro.app.core.platforms.PlatformAccountState
 import com.multilivestudiopro.app.core.platforms.PlatformType
+import com.multilivestudiopro.app.core.streaming.RtmpStreamingService
+import com.multilivestudiopro.app.core.streaming.StreamSessionConfig
 import com.multilivestudiopro.app.core.usb.UsbCaptureCardState
 import com.multilivestudiopro.app.data.preset.BroadcastPreset
 import kotlinx.coroutines.async
@@ -116,7 +118,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _isCreatingBroadcasts = MutableStateFlow(false)
     val isCreatingBroadcasts: StateFlow<Boolean> = _isCreatingBroadcasts.asStateFlow()
 
+    private val _relayBaseUrl = MutableStateFlow(platformIntegrations.getRelayBaseUrl())
+    val relayBaseUrl: StateFlow<String> = _relayBaseUrl.asStateFlow()
+
     init {
+        // Observe REAL RTMP/RTMPS engine telemetry (honest LIVE state & error reporting!)
+        viewModelScope.launch {
+            RtmpStreamingService.liveTelemetry.collect { tel ->
+                _liveState.value = _liveState.value.copy(
+                    isLiveConfirmed = tel.isLive,
+                    isConnecting = tel.isConnecting,
+                    statusBanner = if (tel.statusMessage == "Idle") _liveState.value.statusBanner else tel.statusMessage,
+                    elapsedSec = if (!tel.isLive) 0L else _liveState.value.elapsedSec
+                )
+            }
+        }
         // Hydrate Page/Channel lists for already-remembered logins when reopening the app
         viewModelScope.launch {
             _platforms.value.filter { it.connected && it.platform != PlatformType.CUSTOM_RTMP }.forEach { p ->
@@ -272,6 +288,29 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _authNotice.value = null
     }
 
+    fun setAuthNotice(message: String) {
+        _authNotice.value = message
+    }
+
+    fun saveRelayBaseUrl(url: String) {
+        platformIntegrations.setRelayBaseUrl(url)
+        _relayBaseUrl.value = platformIntegrations.getRelayBaseUrl()
+        _authNotice.value = "บันทึก Server URL เรียบร้อยแล้ว: ${_relayBaseUrl.value}"
+    }
+
+    fun attemptOAuthLogin(platform: PlatformType, onOpenUrl: (String) -> Unit) {
+        viewModelScope.launch {
+            _authNotice.value = "กำลังตรวจสอบการเชื่อมต่อกับเซิร์ฟเวอร์ล็อกอิน ${platform.displayName}..."
+            val probe = platformIntegrations.checkOAuthReadiness(platform)
+            if (probe.canLaunchBrowser && probe.loginUrl.isNotBlank()) {
+                _authNotice.value = null
+                onOpenUrl(probe.loginUrl)
+            } else {
+                _authNotice.value = probe.message
+            }
+        }
+    }
+
     fun handleOAuthCallback(
         platformSlug: String,
         status: String,
@@ -404,7 +443,54 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         keystoreManager.saveSelectedPlatforms(nextList.filter { it.selected }.map { it.platform.name }.toSet())
     }
 
+    fun hasCustomRtmpConfigured(): Boolean {
+        val url = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty().trim()
+        return url.startsWith("rtmp://", ignoreCase = true) || url.startsWith("rtmps://", ignoreCase = true)
+    }
+
+    /** Starts REAL H.264/AAC RTMP/RTMPS live stream directly from this phone via RootEncoder! */
+    fun startDirectRtmpLive(): Boolean {
+        val url = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_RTMP_URL).orEmpty().trim()
+        val key = keystoreManager.getSecret(com.multilivestudiopro.app.core.security.KeystoreManager.KEY_CUSTOM_STREAM_KEY).orEmpty().trim()
+        if (RtmpStreamingService.buildRtmpEndpoint(url, key) == null) {
+            _liveState.value = _liveState.value.copy(
+                statusBanner = "ยังไม่ได้ตั้งค่า RTMP URL (ไปที่แท็บ Platforms → Custom RTMP แล้วกดบันทึก)"
+            )
+            return false
+        }
+
+        val q = _quality.value
+        val (w, h) = when (q.resolution) {
+            "480p" -> if (q.isLandscapeOutput) 854 to 480 else 480 to 854
+            "1080p" -> if (q.isLandscapeOutput) 1920 to 1080 else 1080 to 1920
+            else -> if (q.isLandscapeOutput) 1280 to 720 else 720 to 1280
+        }
+        val rotation = if (q.isLandscapeOutput) 0 else 90
+
+        _liveState.value = _liveState.value.copy(
+            isConnecting = true,
+            isLiveConfirmed = false,
+            elapsedSec = 0L,
+            statusBanner = "กำลังเริ่มสตรีม RTMP..."
+        )
+        RtmpStreamingService.start(
+            context = app,
+            config = StreamSessionConfig(
+                width = w,
+                height = h,
+                fps = q.fps.coerceIn(15, 30),
+                videoBitrateBps = (q.videoBitrateKbps.coerceIn(800, 6000)) * 1000,
+                audioBitrateBps = 128_000,
+                rtmpIngestUrl = url,
+                streamKey = key,
+                rotationDeg = rotation
+            )
+        )
+        return true
+    }
+
     fun stopLiveSession() {
+        RtmpStreamingService.stop(app)
         _liveState.value = _liveState.value.copy(
             isLiveConfirmed = false,
             isConnecting = false,

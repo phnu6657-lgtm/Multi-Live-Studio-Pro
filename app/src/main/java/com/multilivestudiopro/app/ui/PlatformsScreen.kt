@@ -36,13 +36,19 @@ fun PlatformsScreen(vm: StudioViewModel) {
     val authNotice by vm.authNotice.collectAsState()
     val keystore = vm.keystoreManager
 
+    val savedRelayUrl by vm.relayBaseUrl.collectAsState()
     var customUrl by remember { mutableStateOf(keystore.getSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL) ?: "") }
     var customKey by remember { mutableStateOf("") }
+    var serverUrlInput by remember(savedRelayUrl) { mutableStateOf(savedRelayUrl) }
     var savedMsg by remember { mutableStateOf<String?>(null) }
 
     val launchOAuth: (PlatformType) -> Unit = { p ->
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("${BuildConfig.RELAY_BASE_URL}/oauth/${p.oauthSlug}/start"))
-        runCatching { context.startActivity(intent) }
+        vm.attemptOAuthLogin(p) { loginUrl ->
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(loginUrl))
+            runCatching { context.startActivity(intent) }.onFailure {
+                vm.setAuthNotice("ไม่พบเบราว์เซอร์สำหรับเปิดหน้าล็อกอิน ${p.displayName} กรุณาติดตั้ง Chrome หรือใช้ Custom RTMP ด้านล่าง")
+            }
+        }
     }
 
     val handlePlatformToggle: (PlatformAccountState) -> Unit = { item ->
@@ -282,7 +288,7 @@ fun PlatformsScreen(vm: StudioViewModel) {
             }
         }
 
-        // Custom RTMP Backup (can be checked simultaneously alongside logged-in apps)
+        // Custom RTMP Direct Live (works directly from phone — Facebook Live, YouTube Live, or any RTMP server!)
         item {
             Column(
                 modifier = Modifier
@@ -298,33 +304,56 @@ fun PlatformsScreen(vm: StudioViewModel) {
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(Icons.Rounded.Security, contentDescription = null, tint = StudioColors.OnAirGreenBright, modifier = Modifier.size(16.dp))
-                    Text("Custom RTMP สำรอง (Keystore AES-256)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("RTMP / RTMPS ไลฟ์ตรงจากมือถือ (Keystore AES-256)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+                Text(
+                    "เลือกพรีเซ็ตด้านล่าง แล้ววาง Stream Key จากหน้า Facebook Live Producer / YouTube Studio เพื่อกดไลฟ์ได้ทันที",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SmallActionPill("Facebook Live") {
+                        customUrl = "rtmps://live-api-s.facebook.com:443/rtmp/"
+                        savedMsg = "ใส่ URL ของ Facebook Live แล้ว — วาง Stream Key ด้านล่างแล้วกดบันทึก"
+                    }
+                    SmallActionPill("YouTube Live") {
+                        customUrl = "rtmp://a.rtmp.youtube.com/live2/"
+                        savedMsg = "ใส่ URL ของ YouTube Live แล้ว — วาง Stream Key ด้านล่างแล้วกดบันทึก"
+                    }
                 }
                 OutlinedTextField(
                     value = customUrl,
                     onValueChange = { customUrl = it },
-                    label = { Text("RTMP / RTMPS Ingest URL") },
+                    label = { Text("RTMP / RTMPS Ingest URL (วางรวม Key ในช่องนี้ก็ได้)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = customKey,
                     onValueChange = { customKey = it },
-                    label = { Text("Stream Key สำรอง (เข้ารหัสในเครื่อง)") },
+                    label = { Text("Stream Key (เข้ารหัสในเครื่อง · เว้นว่างได้ถ้ารวมไว้ใน URL)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 Button(
                     onClick = {
-                        if (customUrl.startsWith("rtmp://") || customUrl.startsWith("rtmps://")) {
-                            keystore.saveSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL, customUrl.trim())
+                        val trimmedUrl = customUrl.trim()
+                        if (trimmedUrl.startsWith("rtmp://", ignoreCase = true) ||
+                            trimmedUrl.startsWith("rtmps://", ignoreCase = true)
+                        ) {
+                            keystore.saveSecret(KeystoreManager.KEY_CUSTOM_RTMP_URL, trimmedUrl)
                             if (customKey.isNotBlank()) {
                                 keystore.saveSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY, customKey.trim())
                                 customKey = ""
+                            } else {
+                                keystore.removeSecret(KeystoreManager.KEY_CUSTOM_STREAM_KEY)
                             }
+                            // Auto-select Custom RTMP so user can hit GO LIVE right away
+                            val nextSel = keystore.getSelectedPlatforms() + PlatformType.CUSTOM_RTMP.name
+                            keystore.saveSelectedPlatforms(nextSel)
                             vm.refreshPlatforms()
-                            savedMsg = "บันทึกช่องทาง RTMP สำรองเรียบร้อยแล้ว"
+                            savedMsg = "บันทึกเรียบร้อย · กลับหน้า Studio กด GO LIVE → เริ่มไลฟ์ RTMP ได้เลย!"
                         } else {
                             savedMsg = "URL ต้องขึ้นต้นด้วย rtmp:// หรือ rtmps://"
                         }
@@ -332,10 +361,55 @@ fun PlatformsScreen(vm: StudioViewModel) {
                     modifier = Modifier.fillMaxWidth().height(46.dp),
                     shape = RoundedCornerShape(10.dp)
                 ) {
-                    Text("บันทึกปลายทาง RTMP สำรอง", fontWeight = FontWeight.SemiBold)
+                    Text("บันทึกปลายทาง RTMP พร้อมไลฟ์", fontWeight = FontWeight.SemiBold)
                 }
                 savedMsg?.let {
                     Text(it, color = StudioColors.OnAirGreenBright, fontSize = 11.sp)
+                }
+            }
+        }
+
+        // Editable Backend / Relay Server URL for Zero-Key OAuth Login
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(StudioColors.Surface)
+                    .border(1.dp, StudioColors.Hairline, RoundedCornerShape(12.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Server URL สำหรับล็อกอิน Facebook / Google", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                OutlinedTextField(
+                    value = serverUrlInput,
+                    onValueChange = { serverUrlInput = it },
+                    label = { Text("Backend / Relay HTTPS URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { vm.saveRelayBaseUrl(serverUrlInput) },
+                        modifier = Modifier.weight(1f).height(40.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("บันทึก URL", fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = {
+                            vm.saveRelayBaseUrl(serverUrlInput)
+                            vm.attemptOAuthLogin(PlatformType.FACEBOOK) { loginUrl ->
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(loginUrl)))
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f).height(40.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("ทดสอบล็อกอิน FB", fontSize = 11.sp)
+                    }
                 }
             }
         }
